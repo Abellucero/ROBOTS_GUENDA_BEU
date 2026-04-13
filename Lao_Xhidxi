@@ -1,0 +1,2776 @@
+// ==================================================================================================================
+//   Lao_Xhidxi_Arduino_MAESTRO_32 - DETECTOR DE BLANCO + SENSOR ULTRASÓNICO PARA FOLLOWING (CORREGIDO)
+// ==================================================================================================================
+// 📌 Autor: Abel
+// 📅 Fecha: 22 de marzo de 2026
+// 🚀 CORRECCIÓN: El maestro ahora consulta periódicamente al esclavo usando requestFrom()
+// 🚀 MODIFICACIÓN: Agregada detección de alerta desde ESP32 centinela (pin 4)
+// ==================================================================================================================
+
+#include <Wire.h>
+
+// --- CONFIGURACIÓN DE PINES ---
+#define SENSOR_ABISMO_IZQ 2
+#define SENSOR_ABISMO_DER 3
+#define SENSOR_IR_IZQ     7
+#define SENSOR_IR_DER     6
+#define PIN_ALERTA_IR     4        // Pin para recibir señal del centinela IR
+
+// --- PINES PARA SENSOR DE COLOR TCS3200 ---
+#define S0 8
+#define S1 9
+#define S2 10
+#define S3 11
+#define OUT 12
+
+// --- PINES PARA SENSOR ULTRASÓNICO (HC-SR04) ---
+#define TRIG_PIN A0        // Pin para disparar el ultrasonido
+#define ECHO_PIN A1        // Pin para recibir el eco
+
+// --- CONSTANTES I2C ---
+#define SLAVE_ADDRESS 0x08
+#define BAUD_RATE 9600
+#define I2C_TIMEOUT 100
+#define MAX_RETRIES 3
+
+// --- COMANDOS I2C (MAESTRO -> ESCLAVO) ---
+#define CMD_PING                0xFF
+#define CMD_ABISMO_DETECTADO    0x80
+#define CMD_OBSTACULO_IZQ       0x81
+#define CMD_OBSTACULO_DER       0x82
+#define CMD_OBSTACULO_AMBOS     0x83
+#define CMD_LATERAL_LIBRE       0x84
+#define CMD_BLANCO_DETECTADO    0x93
+#define CMD_CENTINELA_ALERTA    0x99    // Alerta desde sensor láser
+
+// --- COMANDOS I2C PARA FOLLOWING (MAESTRO -> ESCLAVO) ---
+#define CMD_FOLLOWING_DATA              0x96
+#define CMD_FOLLOWING_DEMASIADO_CERCA   0x97
+#define CMD_FOLLOWING_DEMASIADO_LEJOS   0x98
+
+// --- COMANDOS I2C (ESCLAVO -> MAESTRO) - NUEVOS ---
+#define CMD_ESCLAVO_FOLLOWING_ACTIVO    0xE1
+#define CMD_ESCLAVO_FOLLOWING_INACTIVO  0xE2
+
+// --- UMBRALES PARA DETECCIÓN DE BLANCO ---
+#define UMBRAL_MAXIMO_BLANCO 100
+#define UMBRAL_DIFERENCIA_BLANCO 20
+#define UMBRAL_OSCURIDAD 30000
+
+// --- CONSTANTES PARA SENSOR ULTRASÓNICO ---
+#define MAX_DISTANCE 200
+#define OBJETO_DEMASIADO_CERCA 15
+#define OBJETO_DEMASIADO_LEJOS 180
+#define INTERVALO_LECTURA_US 100
+
+// --- VARIABLES GLOBALES ---
+bool abismoIzqDetectado = false;
+bool abismoDerDetectado = false;
+bool obstaculoIzqDetectado = false;
+bool obstaculoDerDetectado = false;
+unsigned long ultimoReporte = 0;
+const unsigned long INTERVALO_REPORTE = 5000;
+byte estadoGeneral = 0;
+unsigned long lastI2CSuccess = 0;
+int i2cErrorCount = 0;
+
+unsigned long lastPing = 0;
+const unsigned long PING_INTERVAL = 2000;
+bool esclavoRespondiendo = true;
+unsigned long ultimaRespuestaEsclavo = 0;
+
+// --- VARIABLES DE COLOR ---
+int frecuenciaRoja = 0;
+int frecuenciaVerde = 0;
+int frecuenciaAzul = 0;
+bool blancoDetectado = false;
+unsigned long ultimaLecturaColor = 0;
+const unsigned long INTERVALO_LECTURA_COLOR = 200;
+
+bool ultimoBlancoEnviado = false;
+unsigned long tiempoUltimoEnvio = 0;
+const unsigned long COOLDOWN_ENVIO = 5000;
+
+// --- VARIABLES PARA SENSOR ULTRASÓNICO ---
+unsigned long ultimaLecturaUS = 0;
+int distanciaObjeto = 0;
+bool modoFollowingActivo = false;
+unsigned long ultimoEnvioFollowing = 0;
+const unsigned long INTERVALO_ENVIO_FOLLOWING = 150;
+
+// --- NUEVAS VARIABLES PARA CONSULTAR ESTADO DEL ESCLAVO ---
+bool esclavoFollowingActivo = false;
+unsigned long ultimaConsultaEstado = 0;
+const unsigned long INTERVALO_CONSULTA_ESTADO = 500;
+
+// --- NUEVAS VARIABLES PARA ALERTA DEL CENTINELA ---
+unsigned long ultimaAlertaCentinela = 0;
+const unsigned long COOLDOWN_ALERTA_CENTINELA = 5000;  // 5 segundos entre alertas
+
+// --- PROTOTIPOS ---
+bool enviarComandoI2C(byte comando);
+bool enviarDatosI2C(byte comando, int valor);
+void verificarSensoresAbismo();
+void verificarSensoresIR();
+void reportarEstado();
+void deshabilitarPullUpInterno();
+void inicializarSensorColor();
+void leerSensorColor();
+bool esSuperficieBlanca();
+float medirDistanciaUltrasonido();
+void enviarDatosFollowing();
+void consultarEstadoEsclavo();  // NUEVA FUNCIÓN
+
+// =================================================================
+// === CONFIGURACIÓN INICIAL ===
+// =================================================================
+void setup() {
+  Serial.begin(BAUD_RATE);
+  Serial.println(F("\n\n=========================================="));
+  Serial.println(F("  ARDUINO MAESTRO - DETECTOR BLANCO + FOLLOWING"));
+  Serial.println(F("  VERSIÓN CORREGIDA CON REQUEST AL ESCLAVO"));
+  Serial.println(F("=========================================="));
+  
+  deshabilitarPullUpInterno();
+  
+  pinMode(SENSOR_ABISMO_IZQ, INPUT_PULLUP);
+  pinMode(SENSOR_ABISMO_DER, INPUT_PULLUP);
+  pinMode(SENSOR_IR_IZQ, INPUT_PULLUP);
+  pinMode(SENSOR_IR_DER, INPUT_PULLUP);
+  pinMode(PIN_ALERTA_IR, INPUT);
+  
+  // Configurar pines del sensor ultrasónico
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  pinMode(S0, OUTPUT);
+  pinMode(S1, OUTPUT);
+  pinMode(S2, OUTPUT);
+  pinMode(S3, OUTPUT);
+  pinMode(OUT, INPUT);
+
+  digitalWrite(S0, HIGH);
+  digitalWrite(S1, LOW);
+  
+  Serial.println(F("🔌 Sensor de color listo"));
+  Serial.println(F("📡 Sensor ultrasónico listo (TRIG=A0, ECHO=A1)"));
+  
+  Wire.begin(); // Iniciar como maestro
+  Wire.setClock(100000);
+  delay(100);
+  
+  Serial.println(F("📡 I2C configurado como MAESTRO"));
+  
+  Serial.println(F("\n📊 UMBRALES BLANCO:"));
+  Serial.print(F("   • Máximo individual: ")); Serial.println(UMBRAL_MAXIMO_BLANCO);
+  Serial.print(F("   • Máxima diferencia: ")); Serial.println(UMBRAL_DIFERENCIA_BLANCO);
+  Serial.println(F("==========================================\n"));
+  
+  ultimaRespuestaEsclavo = millis();
+}
+
+void deshabilitarPullUpInterno() {
+  pinMode(A4, INPUT);
+  pinMode(A5, INPUT);
+  digitalWrite(A4, LOW);
+  digitalWrite(A5, LOW);
+  delay(10);
+  Serial.println(F("✅ Pull-up I2C deshabilitados"));
+}
+
+void leerSensorColor() {
+  digitalWrite(S2, LOW);
+  digitalWrite(S3, LOW);
+  delay(50);
+  frecuenciaRoja = pulseIn(OUT, LOW, 100000);
+  if (frecuenciaRoja == 0) frecuenciaRoja = 40000;
+
+  digitalWrite(S2, HIGH);
+  digitalWrite(S3, HIGH);
+  delay(50);
+  frecuenciaVerde = pulseIn(OUT, LOW, 100000);
+  if (frecuenciaVerde == 0) frecuenciaVerde = 40000;
+
+  digitalWrite(S2, LOW);
+  digitalWrite(S3, HIGH);
+  delay(50);
+  frecuenciaAzul = pulseIn(OUT, LOW, 100000);
+  if (frecuenciaAzul == 0) frecuenciaAzul = 40000;
+}
+
+// =================================================================
+// === NUEVA FUNCIÓN: CONSULTAR ESTADO DEL ESCLAVO ===
+// =================================================================
+void consultarEstadoEsclavo() {
+  if (!esclavoRespondiendo) return;
+  
+  // El maestro solicita 1 byte al esclavo
+  Wire.requestFrom(SLAVE_ADDRESS, 1);
+  
+  if (Wire.available()) {
+    byte estado = Wire.read();
+    
+    if (estado == CMD_ESCLAVO_FOLLOWING_ACTIVO) {
+      if (!esclavoFollowingActivo) {
+        Serial.println(F("📢 ESCLAVO: Modo following ACTIVADO"));
+        esclavoFollowingActivo = true;
+      }
+    } else if (estado == CMD_ESCLAVO_FOLLOWING_INACTIVO) {
+      if (esclavoFollowingActivo) {
+        Serial.println(F("📢 ESCLAVO: Modo following DESACTIVADO"));
+        esclavoFollowingActivo = false;
+      }
+    }
+  }
+}
+
+// =================================================================
+// === FUNCIÓN PARA MEDIR DISTANCIA CON ULTRASONIDO ===
+// =================================================================
+float medirDistanciaUltrasonido() {
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  long duracion = pulseIn(ECHO_PIN, HIGH, 30000);
+  float distancia = duracion / 58.0;
+  
+  if (distancia < 2) distancia = 2;
+  if (distancia > MAX_DISTANCE) distancia = MAX_DISTANCE;
+  if (duracion == 0) distancia = MAX_DISTANCE;
+  
+  return distancia;
+}
+
+// =================================================================
+// === ENVIAR DATOS DE FOLLOWING POR I2C (2 bytes) ===
+// =================================================================
+bool enviarDatosI2C(byte comando, int valor) {
+  for (int intento = 0; intento < MAX_RETRIES; intento++) {
+    Wire.beginTransmission(SLAVE_ADDRESS);
+    Wire.write(comando);
+    Wire.write((byte)(valor >> 8));
+    Wire.write((byte)(valor & 0xFF));
+    
+    unsigned long inicio = millis();
+    byte error = 4;
+    
+    while (millis() - inicio < I2C_TIMEOUT) {
+      error = Wire.endTransmission();
+      if (error == 0) break;
+      delay(5);
+    }
+    
+    if (error == 0) {
+      lastI2CSuccess = millis();
+      i2cErrorCount = max(0, i2cErrorCount - 1);
+      return true;
+    } else {
+      i2cErrorCount++;
+      delay(10 * (intento + 1));
+    }
+  }
+  return false;
+}
+
+// =================================================================
+// === ENVIAR COMANDO SIMPLE POR I2C ===
+// =================================================================
+bool enviarComandoI2C(byte comando) {
+  static byte ultimoComando = 0;
+  static unsigned long ultimoEnvioComando = 0;
+  
+  if (comando != CMD_PING && comando == ultimoComando && (millis() - ultimoEnvioComando) < 1000) {
+    return true;
+  }
+  
+  if (comando != CMD_PING) {
+    ultimoComando = comando;
+    ultimoEnvioComando = millis();
+  }
+  
+  for (int intento = 0; intento < MAX_RETRIES; intento++) {
+    Wire.beginTransmission(SLAVE_ADDRESS);
+    Wire.write(comando);
+    
+    unsigned long inicio = millis();
+    byte error = 4;
+    
+    while (millis() - inicio < I2C_TIMEOUT) {
+      error = Wire.endTransmission();
+      if (error == 0) break;
+      delay(5);
+    }
+    
+    if (error == 0) {
+      lastI2CSuccess = millis();
+      i2cErrorCount = max(0, i2cErrorCount - 1);
+      return true;
+    } else {
+      i2cErrorCount++;
+      delay(10 * (intento + 1));
+    }
+  }
+  return false;
+}
+
+// =================================================================
+// === ENVIAR DATOS DE FOLLOWING AL ESCLAVO (CORREGIDO) ===
+// =================================================================
+void enviarDatosFollowing() {
+  if (!esclavoRespondiendo) return; // No hacer nada si el esclavo no responde
+  
+  // Leer la distancia
+  float distanciaFloat = medirDistanciaUltrasonido();
+  int distancia = (int)distanciaFloat; // Convertir a entero para enviar
+  
+  // Limitar el rango de la distancia para que los valores extremos no saturen la comunicación
+  distancia = constrain(distancia, 0, MAX_DISTANCE);
+  
+  // Enviar el comando según la distancia
+  if (distancia < OBJETO_DEMASIADO_CERCA) {
+    Serial.print(F("⚠️ [FOLLOWING] CERCANO: ")); Serial.println(distancia);
+    // Enviar el comando con el valor de distancia para que el esclavo sepa cuánto retroceder
+    enviarDatosI2C(CMD_FOLLOWING_DEMASIADO_CERCA, distancia);
+  } 
+  else if (distancia > OBJETO_DEMASIADO_LEJOS) {
+    Serial.print(F("🔍 [FOLLOWING] LEJOS: ")); Serial.println(distancia);
+    // Enviar el comando con el valor de distancia para que el esclavo sepa cuánto avanzar
+    enviarDatosI2C(CMD_FOLLOWING_DEMASIADO_LEJOS, distancia);
+  } 
+  else {
+    Serial.print(F("📏 [FOLLOWING] Distancia: ")); Serial.println(distancia);
+    enviarDatosI2C(CMD_FOLLOWING_DATA, distancia);
+  }
+}
+
+// =================================================================
+// === DETECCIÓN DE BLANCO ===
+// =================================================================
+bool esSuperficieBlanca() {
+  int r = frecuenciaRoja;
+  int v = frecuenciaVerde;
+  int a = frecuenciaAzul;
+  
+  int maximo = max(r, max(v, a));
+  int minimo = min(r, min(v, a));
+  int diferencia = maximo - minimo;
+  
+  Serial.print(F("📊 R=")); Serial.print(r);
+  Serial.print(F(" V=")); Serial.print(v);
+  Serial.print(F(" A=")); Serial.print(a);
+  Serial.print(F(" | dif=")); Serial.print(diferencia);
+  
+  if (r < UMBRAL_MAXIMO_BLANCO && 
+      v < UMBRAL_MAXIMO_BLANCO && 
+      a < UMBRAL_MAXIMO_BLANCO && 
+      diferencia < UMBRAL_DIFERENCIA_BLANCO) {
+    Serial.println(F(" ⚪ BLANCO!"));
+    return true;
+  } else {
+    Serial.println(F(" ❌ NO"));
+    return false;
+  }
+}
+
+// =================================================================
+// === BUCLE PRINCIPAL ===
+// =================================================================
+void loop() {
+  verificarSensoresAbismo();
+  verificarSensoresIR();
+  
+  // --- NUEVO: DETECCIÓN DE ALERTA DEL CENTINELA IR ---
+  // Detectar flanco de subida (cuando el ESP32 envía pulso HIGH)
+  static bool estadoAnteriorIR = LOW;
+  bool estadoActualIR = digitalRead(PIN_ALERTA_IR);
+  
+  if (estadoActualIR == HIGH && estadoAnteriorIR == LOW) {
+    // Flanco de subida detectado: alerta del centinela
+    if (millis() - ultimaAlertaCentinela > COOLDOWN_ALERTA_CENTINELA) {
+      Serial.println(F("🔴 ¡ALERTA DEL CENTINELA! Enviando comando al esclavo..."));
+      if (enviarComandoI2C(CMD_CENTINELA_ALERTA)) {
+        ultimaAlertaCentinela = millis();
+        Serial.println(F("✅ Comando CENTINELA_ALERTA enviado correctamente"));
+      } else {
+        Serial.println(F("❌ Fallo al enviar comando CENTINELA_ALERTA"));
+      }
+    }
+  }
+  estadoAnteriorIR = estadoActualIR;
+  // --- FIN DETECCIÓN DE ALERTA ---
+  
+  // --- LECTURA DE COLOR ---
+  if (millis() - ultimaLecturaColor > INTERVALO_LECTURA_COLOR) {
+    leerSensorColor();
+    
+    blancoDetectado = esSuperficieBlanca();
+    
+    if (blancoDetectado && esclavoRespondiendo) {
+      if (!ultimoBlancoEnviado || millis() - tiempoUltimoEnvio > COOLDOWN_ENVIO) {
+        if (enviarComandoI2C(CMD_BLANCO_DETECTADO)) {
+          ultimoBlancoEnviado = true;
+          tiempoUltimoEnvio = millis();
+          Serial.println(F("✅ COMANDO BLANCO ENVIADO"));
+          delay(3000);
+        }
+      }
+    } else {
+      ultimoBlancoEnviado = false;
+    }
+    
+    ultimaLecturaColor = millis();
+  }
+  
+  // --- CONSULTAR ESTADO DEL ESCLAVO PERIÓDICAMENTE (NUEVO) ---
+  if (millis() - ultimaConsultaEstado > INTERVALO_CONSULTA_ESTADO) {
+    ultimaConsultaEstado = millis();
+    consultarEstadoEsclavo();
+  }
+  
+  // --- MODO FOLLOWING: SE ACTIVA SEGÚN EL ESTADO DEL ESCLAVO ---
+  if (esclavoFollowingActivo && esclavoRespondiendo) {
+    if (millis() - ultimoEnvioFollowing >= INTERVALO_ENVIO_FOLLOWING) {
+      enviarDatosFollowing();
+      ultimoEnvioFollowing = millis();
+    }
+  }
+  
+  // --- HEARTBEAT I2C ---
+  if (millis() - lastPing > PING_INTERVAL) {
+    if (enviarComandoI2C(CMD_PING)) {
+      if (!esclavoRespondiendo) {
+        Serial.println(F("✅ ESCLAVO RECUPERADO"));
+        esclavoRespondiendo = true;
+      }
+      ultimaRespuestaEsclavo = millis();
+    } else {
+      if (esclavoRespondiendo) {
+        Serial.println(F("⚠️ ESCLAVO NO RESPONDE"));
+        esclavoRespondiendo = false;
+      }
+    }
+    lastPing = millis();
+  }
+  
+  // --- REPORTE PERIÓDICO ---
+  if (millis() - ultimoReporte >= INTERVALO_REPORTE) {
+    reportarEstado();
+    ultimoReporte = millis();
+  }
+  
+  delay(50);
+}
+
+// =================================================================
+// === VERIFICAR SENSORES DE ABISMO ===
+// =================================================================
+void verificarSensoresAbismo() {
+  static unsigned long ultimaDeteccion = 0;
+  const unsigned long DEBOUNCE_TIME = 500;
+  
+  bool abismoIzqActual = (digitalRead(SENSOR_ABISMO_IZQ) == LOW);
+  bool abismoDerActual = (digitalRead(SENSOR_ABISMO_DER) == LOW);
+  
+  if (abismoIzqActual != abismoIzqDetectado || abismoDerActual != abismoDerDetectado) {
+    if (millis() - ultimaDeteccion > DEBOUNCE_TIME) {
+      ultimaDeteccion = millis();
+      abismoIzqDetectado = abismoIzqActual;
+      abismoDerDetectado = abismoDerActual;
+      
+      if (abismoIzqDetectado || abismoDerDetectado) {
+        Serial.println(F("⚠️ ABISMO DETECTADO"));
+        enviarComandoI2C(CMD_ABISMO_DETECTADO);
+      }
+    }
+  }
+}
+
+// =================================================================
+// === VERIFICAR SENSORES IR LATERALES ===
+// =================================================================
+void verificarSensoresIR() {
+  static unsigned long ultimaDeteccionIR = 0;
+  const unsigned long DEBOUNCE_TIME_IR = 300;
+  
+  bool obstaculoIzqActual = (digitalRead(SENSOR_IR_IZQ) == LOW);
+  bool obstaculoDerActual = (digitalRead(SENSOR_IR_DER) == LOW);
+  
+  if (obstaculoIzqActual != obstaculoIzqDetectado || obstaculoDerActual != obstaculoDerDetectado) {
+    if (millis() - ultimaDeteccionIR > DEBOUNCE_TIME_IR) {
+      ultimaDeteccionIR = millis();
+      obstaculoIzqDetectado = obstaculoIzqActual;
+      obstaculoDerDetectado = obstaculoDerActual;
+      
+      if (obstaculoIzqDetectado && !obstaculoDerDetectado) {
+        Serial.println(F("🚧 OBSTÁCULO IZQUIERDO"));
+        enviarComandoI2C(CMD_OBSTACULO_IZQ);
+      } else if (!obstaculoIzqDetectado && obstaculoDerDetectado) {
+        Serial.println(F("🚧 OBSTÁCULO DERECHO"));
+        enviarComandoI2C(CMD_OBSTACULO_DER);
+      } else if (obstaculoIzqDetectado && obstaculoDerDetectado) {
+        Serial.println(F("🚧 OBSTÁCULO AMBOS LADOS"));
+        enviarComandoI2C(CMD_OBSTACULO_AMBOS);
+      } else {
+        enviarComandoI2C(CMD_LATERAL_LIBRE);
+      }
+    }
+  }
+}
+
+// =================================================================
+// === REPORTAR ESTADO ===
+// =================================================================
+void reportarEstado() {
+  Serial.println(F("\n=== REPORTE MAESTRO ==="));
+  Serial.print(F("📊 R: ")); Serial.print(frecuenciaRoja);
+  Serial.print(F(" V: ")); Serial.print(frecuenciaVerde);
+  Serial.print(F(" A: ")); Serial.println(frecuenciaAzul);
+  
+  int maximo = max(frecuenciaRoja, max(frecuenciaVerde, frecuenciaAzul));
+  int minimo = min(frecuenciaRoja, min(frecuenciaVerde, frecuenciaAzul));
+  int diferencia = maximo - minimo;
+  
+  Serial.print(F("📈 Diferencia: ")); Serial.println(diferencia);
+  Serial.print(F("⚪ Blanco: ")); Serial.println(blancoDetectado ? "SÍ" : "NO");
+  Serial.print(F("🔧 Errores I2C: ")); Serial.println(i2cErrorCount);
+  Serial.print(F("📡 Esclavo following: ")); Serial.println(esclavoFollowingActivo ? "ACTIVO" : "INACTIVO");
+  if (esclavoFollowingActivo) {
+    Serial.print(F("📏 Distancia objeto: ")); Serial.print(distanciaObjeto); Serial.println(F(" cm"));
+  }
+  Serial.println(F("================\n"));
+}                             
+
+// ==================================================================================================================
+// 🤖✨ Lao_Xhidzi_Arduino_ESCLAVO_32 - VERSIÓN OPTIMIZADA CON SALIDA DE FOLLOWING POR APLAUSO
+// VERSIÓN: Following con salida por sonido (aplauso) - TRANSICIÓN LIMPIA
+// ==================================================================================================================
+// 📌 Autor: Abel
+// 📅 Fecha: 22 de marzo de 2026
+// 🚀 MODIFICACIÓN: El sensor de sonido ahora solo se usa en Following_Function() para salir con aplauso.
+//    Eliminado el sistema de detección de pitidos del centinela.
+//    Eliminados Serial.prints no esenciales para ahorrar espacio.
+//    CORREGIDA la transición de Following a Exploración para evitar comportamiento errático.
+//    MODIFICACIÓN: Agregada respuesta a alerta del centinela (comando 0x99)
+// ==================================================================================================================
+
+#include <Servo.h> 
+#include <Adafruit_NeoPixel.h>
+#include <Wire.h>
+#include <avr/wdt.h>
+
+// --- CONFIGURACIÓN DE HARDWARE ---
+#define BUZZER_PIN A0
+#define SOUND_SENSOR_PIN A3  
+#define NEOPIXEL_PIN A2
+#define NUMPIXELS 3
+#define I2C_ADDRESS 0x08
+
+// --- CONSTANTES DE NAVEGACIÓN MEJORADAS ---
+#define OBSTACLE_DISTANCE 25
+#define DANGER_DISTANCE 12
+#define FOLLOWING_STOP_DISTANCE 15
+#define MAX_TARGET_DISTANCE 700
+#define TURN_DURATION_90_DEG 650
+#define TURN_DURATION_45_DEG 300
+#define TURN_DURATION_180_DEG 1300
+
+// --- VELOCIDADES OPTIMIZADAS ---
+#define LOW_SPEED 120
+#define MEDIUM_SPEED 180
+#define HIGH_SPEED 230
+#define CAUTIOUS_SPEED 70
+#define MIN_SPEED 50
+#define CONFIDENCE_SPEED 100
+#define ESCAPE_SPEED_BOOST 1.4
+
+// --- CONSTANTES MEJORADAS ---
+#define MAX_OBSTACLE_HISTORY 15
+#define OBSTACLE_TIME_WINDOW 8000
+#define CONGESTION_THRESHOLD 6
+#define SPEED_RECOVERY_TIME 5000
+#define I2C_BUFFER_CLEAN_INTERVAL 30000
+#define ESCANEO_POSICIONES 5
+
+// --- CONSTANTES PARA SENSOR DE SONIDO (NUEVAS PARA DETECCIÓN DE APLAUSO) ---
+#define SOUND_THRESHOLD 150      // Umbral para considerar un sonido fuerte (aplauso)
+#define SOUND_DEBOUNCE_TIME 500  // Tiempo para evitar múltiples detecciones
+
+// --- CONSTANTES PARA MODO FOLLOWING ---
+#define FOLLOWING_DISTANCIA_IDEAL 50
+#define FOLLOWING_RANGO_MUERTO 10
+#define FOLLOWING_VELOCIDAD_BASE 150
+#define FOLLOWING_VELOCIDAD_MAX 200
+#define FOLLOWING_VELOCIDAD_MIN 80
+#define FOLLOWING_GIRO_BASE 300
+#define FOLLOWING_SIN_OBJETO_TIMEOUT 3000
+
+// --- COMANDOS I2C (MAESTRO -> ESCLAVO) ---
+#define CMD_PING                0xFF
+#define CMD_ABISMO_DETECTADO    0x80
+#define CMD_OBSTACULO_IZQ       0x81
+#define CMD_OBSTACULO_DER       0x82
+#define CMD_OBSTACULO_AMBOS     0x83
+#define CMD_LATERAL_LIBRE       0x84
+#define CMD_BLANCO_DETECTADO    0x93
+#define CMD_CENTINELA_ALERTA    0x99    // Alerta desde sensor láser
+
+// --- COMANDOS I2C PARA FOLLOWING (MAESTRO -> ESCLAVO) ---
+#define CMD_FOLLOWING_DATA              0x96
+#define CMD_FOLLOWING_DEMASIADO_CERCA   0x97
+#define CMD_FOLLOWING_DEMASIADO_LEJOS   0x98
+
+// --- COMANDOS I2C (ESCLAVO -> MAESTRO) - NUEVOS ---
+#define CMD_ESCLAVO_FOLLOWING_ACTIVO    0xE1
+#define CMD_ESCLAVO_FOLLOWING_INACTIVO  0xE2
+
+// --- NOTAS MUSICALES ---
+#define NOTE_GND 0
+#define NOTE_REST 0
+#define NOTE_C4  262
+#define NOTE_CS4 277
+#define NOTE_D4  294
+#define NOTE_DS4 311
+#define NOTE_E4  330
+#define NOTE_F4  349
+#define NOTE_FS4 370
+#define NOTE_G4  392
+#define NOTE_GS4 415
+#define NOTE_A4  440
+#define NOTE_AS4 466
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_CS5 554
+#define NOTE_D5  587
+#define NOTE_DS5 622
+#define NOTE_E5  659
+#define NOTE_F5  698
+#define NOTE_FS5 740
+#define NOTE_G5  784
+#define NOTE_GS5 831
+#define NOTE_A5  880
+#define NOTE_AS5 932
+#define NOTE_B5  988
+#define NOTE_C6  1047
+#define NOTE_CS6 1109
+#define NOTE_D6  1175
+#define NOTE_DS6 1245
+#define NOTE_E6  1319
+#define NOTE_F6  1397
+#define NOTE_FS6 1480
+#define NOTE_G6  1568
+#define NOTE_GS6 1661
+#define NOTE_A6  1760
+#define NOTE_AS6 1865
+#define NOTE_B6  1976
+#define NOTE_C7  2093
+#define NOTE_D7  2349
+#define NOTE_E7  2637
+#define NOTE_F7  2794
+#define NOTE_G7  3136
+#define NOTE_A7  3520
+#define NOTE_B7  3951
+
+// ==================== DECLARACIÓN DE MELODÍAS ====================
+const int mario_melody[] = {NOTE_E7, NOTE_E7, 0, NOTE_E7, 0, NOTE_C7, NOTE_E7, 0, NOTE_G7, 0, 0, 0, NOTE_G6, 0, 0, 0};
+const int mario_durations[] = {12,12,12,12,12,12,12,12,12,12,12,12,12,12,12,12};
+
+const int tetris_melody[] = {NOTE_E5, NOTE_B4, NOTE_C5, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4, NOTE_A4, NOTE_C5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_B4, NOTE_C5, NOTE_D5, NOTE_E5, NOTE_C5, NOTE_A4, NOTE_A4, 0};
+const int tetris_durations[] = {4,8,8,4,8,8,4,8,8,4,8,8,4,8,8,4,4,4,4,4,4};
+
+const int imperial_melody[] = {NOTE_A4, NOTE_A4, NOTE_A4, NOTE_F4, NOTE_C5, NOTE_A4, NOTE_F4, NOTE_C5, NOTE_A4, NOTE_E5, NOTE_E5, NOTE_E5, NOTE_F5, NOTE_C5, NOTE_G4, NOTE_F4, NOTE_C5, NOTE_A4};
+const int imperial_durations[] = {4,4,4,5,12,4,5,12,4,4,4,4,5,12,4,5,12,4};
+
+const int battle_of_endor_melody[] = {NOTE_G4, NOTE_A4, NOTE_B4, NOTE_G4, NOTE_G4, NOTE_A4, NOTE_B4, NOTE_G4, NOTE_B4, NOTE_C5, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_G4, NOTE_G4, NOTE_A4, NOTE_B4, NOTE_A4, NOTE_G4};
+const int battle_of_endor_durations[] = {8,8,8,4,8,8,4,8,8,4,4,4,8,8,4,8,8,4,4,2};
+
+const int star_wars_melody[] = {NOTE_G4, NOTE_G4, NOTE_G4, NOTE_C5, NOTE_G5, NOTE_F5, NOTE_E5, NOTE_D5, NOTE_C6, NOTE_G5, NOTE_F5, NOTE_E5, NOTE_D5, NOTE_C6, NOTE_G5, NOTE_F5, NOTE_E5, NOTE_F5, NOTE_D5};
+const int star_wars_durations[] = {8,8,8,2,2,4,4,4,2,2,4,4,4,2,2,4,4,4,2};
+
+const int imperial_attack_melody[] = {
+  NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4,
+  NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4, NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_C5, NOTE_A4,
+  NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_D4, NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4,
+  NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4, NOTE_G4, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_C5, NOTE_A4
+};
+const int imperial_attack_durations[] = {
+  8,8,8,8,8,8,4,8,8,8,8,4,8,8,8,8,4,8,8,8,4,2,
+  8,8,8,8,8,8,4,8,8,8,8,4,8,8,8,8,4,8,8,8,4,2
+};
+
+const int cantina_melody[] = {NOTE_A4, NOTE_D5, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_E4, NOTE_D4, NOTE_C5, NOTE_A4, NOTE_D5, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_E4, NOTE_F4, NOTE_D4};
+const int cantina_durations[] = {8,8,8,8,8,8,4,4,8,8,8,8,8,8,4,4};
+
+const int pacman_melody[] = {NOTE_B4, NOTE_B4, NOTE_B4, NOTE_B4, NOTE_C5, NOTE_D5, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4, NOTE_G4, NOTE_G4, NOTE_A4, NOTE_B4, NOTE_B4, NOTE_A4, NOTE_A4};
+const int pacman_durations[] = {4,4,4,4,4,4,4,4,4,4,4,4,4,2,2,2,2};
+
+const int undertale_melody[] = {NOTE_G4, NOTE_A4, NOTE_B4, NOTE_C5, NOTE_D5, NOTE_E5, NOTE_F5, NOTE_G5, NOTE_G5, NOTE_F5, NOTE_E5, NOTE_D5, NOTE_C5, NOTE_B4, NOTE_A4, NOTE_G4};
+const int undertale_durations[] = {4,4,4,4,4,4,4,2,2,4,4,4,4,4,4,2};
+
+const int finale_melody[] = {
+  NOTE_C4, NOTE_E4, NOTE_G4, NOTE_C5, NOTE_E5, NOTE_G5, NOTE_C6, NOTE_E6,
+  NOTE_G6, NOTE_E6, NOTE_C6, NOTE_G5, NOTE_E5, NOTE_C5, NOTE_G4, NOTE_E4,
+  NOTE_F4, NOTE_A4, NOTE_C5, NOTE_F5, NOTE_A5, NOTE_C6, NOTE_F6, NOTE_A6,
+  NOTE_C7, NOTE_A6, NOTE_F6, NOTE_C6, NOTE_A5, NOTE_F5, NOTE_C5, NOTE_A4,
+  NOTE_G4, NOTE_B4, NOTE_D5, NOTE_G5, NOTE_B5, NOTE_D6, NOTE_G6, NOTE_B6,
+  NOTE_D7, NOTE_B6, NOTE_G6, NOTE_D6, NOTE_B5, NOTE_G5, NOTE_D5, NOTE_B4,
+  NOTE_C5, NOTE_E5, NOTE_G5, NOTE_C6, NOTE_E6, NOTE_G6, NOTE_C7, 0,
+  NOTE_C7, NOTE_G6, NOTE_E6, NOTE_C6, NOTE_G5, NOTE_E5, NOTE_C5, NOTE_C4
+};
+const int finale_durations[] = {
+  8,8,8,8,8,8,8,8,
+  8,8,8,8,8,8,8,8,
+  8,8,8,8,8,8,8,8,
+  4,4,4,4,4,4,4,4,
+  8,8,8,8,8,8,8,8,
+  4,4,4,4,4,4,4,4,
+  4,4,4,4,4,4,2,2,
+  4,4,4,4,4,4,4,2
+};
+
+const int confirmacion_salida_melody[] = {NOTE_C5, NOTE_E5, NOTE_G5, NOTE_C6};
+const int confirmacion_salida_durations[] = {4, 4, 4, 2};
+
+const int alerta_blanco_melody[] = {NOTE_C5, NOTE_E5, NOTE_G5, NOTE_C6, NOTE_E6, NOTE_G6, NOTE_C7};
+const int alerta_blanco_durations[] = {4, 4, 4, 4, 4, 4, 2};
+
+// ==================== FIN DE DECLARACIÓN DE MELODÍAS ====================
+
+// --- VARIABLES GLOBALES ---
+String BLE_val;
+int base_degrees = 90, arm_degrees = 90, claw_degrees = 90;
+bool forward_flag = false, backward_flag = false, left_flag = false, right_flag = false;
+bool claw_close_flag = false, claw_open_flag = false, arm_forward_flag = false, arm_down_flag = false;
+bool base_anticlockwise_flag = false, base_clockwise_flag = false;
+bool memory_action_flag = false, Avoidance_Function_flag = false;
+bool Anti_drop_Function_flag = false;
+bool Line_tracking_Function_flag = false;
+int Left_Tra_Value = 1, Center_Tra_Value = 1, Right_Tra_Value = 1;
+const int Black_Line = 1;
+int distance = 0;
+int actions_count = 0, auto_count = 0;
+int speed_car = LOW_SPEED;
+
+// --- VARIABLES I2C MEJORADAS ---
+volatile byte i2cCommand = 0;
+volatile bool newI2CCommand = false;
+volatile unsigned long lastI2CReceive = 0;
+bool abismoRemotoDetectado = false;
+bool obstaculoLateralIzq = false;
+bool obstaculoLateralDer = false;
+unsigned long lastI2CBufferClean = 0;
+
+// --- VARIABLES HEARTBEAT ---
+unsigned long lastHeartbeat = 0;
+bool maestroPresente = true;
+unsigned long ultimoComandoMaestro = 0;
+
+// --- VARIABLES PARA MODO FOLLOWING ---
+bool modoFollowingActivo = false;
+int distanciaFollowing = 0;
+unsigned long ultimoDatoFollowing = 0;
+unsigned long ultimoMovimientoFollowing = 0;
+bool objetoPerdido = false;
+int velocidadFollowing = FOLLOWING_VELOCIDAD_BASE;
+int direccionFollowing = 0;
+
+// --- VARIABLES PARA DETECCIÓN DE APLAUSO EN FOLLOWING ---
+unsigned long ultimoAplauso = 0;
+
+// --- VARIABLES PARA ALERTA DEL CENTINELA ---
+bool alertaCentinelaPendiente = false;
+
+// --- NEUROCHAT LITE VARIABLES ---
+#define MAX_EVENTS 15
+#define WINDOW_MS 60000UL
+struct Event {
+  unsigned long timestamp;
+  byte type;
+};
+Event dangerLog[MAX_EVENTS];
+byte eventIndex = 0;
+byte emotionalState = 0;
+
+// --- SISTEMA DE OBSTÁCULOS ULTRASÓNICO MEJORADO ---
+unsigned long obstacleTimestamps[MAX_OBSTACLE_HISTORY];
+byte obstacleIndex = 0;
+int obstacleCount = 0;
+int recentObstacleCount = 0;
+unsigned long lastObstacleTime = 0;
+unsigned long speedReductionStart = 0;
+bool speedReduced = false;
+bool zonaCongestionada = false;
+unsigned long entradaZonaCongestionada = 0;
+
+// --- ARRAYS DE MEMORIA ---
+int claw_read_degress[20] = {0};
+int arm_read_degress[20] = {0};
+int base_read_degress[20] = {0};
+
+// --- VARIABLES PARA EL MODO DE ALERTA POR BLANCO ---
+bool modoAlertaBlancoActivo = false;
+unsigned long ultimoParpadeo = 0;
+bool estadoLed = false;
+
+// --- OBJETOS ---
+Servo myservo1;
+Servo myservo2;
+Servo myservo3;
+Adafruit_NeoPixel strip(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
+
+// =================================================================
+// =========== PROTOTIPOS DE FUNCIONES ===========
+// =================================================================
+void Stop();
+void Move_Forward(int speed);
+void Move_Backward(int speed);
+void Rotate_Left(int speed);
+void Rotate_Right(int speed);
+float checkdistance();
+void read_degress();
+void auto_do();
+void claw_close();
+void claw_open();
+void arm_up();
+void arm_down();
+void arm_base_anticlockwise();
+void arm_base_clockwise();
+void Move_backward_Function();
+void Move_forward_Function();
+void Turn_right_Function();
+void Turn_left_Function();
+void modoAlertaBlanco();
+void Following_Function();
+void procesarFollowing();
+void playTune(const int melody[], const int noteDurations[], int melodySize);
+void colorWipe(uint32_t c, uint8_t wait);
+void rainbow(uint8_t wait);
+void theaterChase(uint32_t c, uint8_t wait);
+uint32_t Wheel(byte WheelPos);
+void policeLights();
+void sparkle(uint32_t c, int count);
+void meteorEffect(uint32_t c, uint8_t wait);
+void registrarObstaculoUltrasonico();
+int calcularVelocidadAdaptativa();
+int calcularDuracionGiro();
+uint32_t getEmotionColor();
+void anunciarEstadoEmocional();
+void logDanger(byte type);
+int countRecentDangers(unsigned long window);
+int escanear5Posiciones();
+void Dynamic_Presentation_Function();
+void playMelodyWithLights(const int melody[], const int noteDurations[], int melodySize, const __FlashStringHelper* melodyName, int lightEffect);
+void Entertainment_Mode_Function();
+void exploracionNeuro();
+void procesarComandoI2C();
+void limpiarBufferI2C();
+void deshabilitarPullUpInterno();
+void receiveI2C(int byteCount);
+void requestEvent();
+bool detectarAplauso();
+
+// =================================================================
+// =========== FUNCIONES DE CONTROL DE MOVIMIENTO BÁSICO ===========
+// =================================================================
+void Stop() {
+  digitalWrite(2, LOW);
+  analogWrite(5, 0);
+  digitalWrite(4, HIGH);
+  analogWrite(6, 0);
+}
+
+void Move_Forward(int speed) {
+  digitalWrite(2, HIGH);
+  analogWrite(5, speed);
+  digitalWrite(4, LOW);
+  analogWrite(6, speed);
+}
+
+void Move_Backward(int speed) {
+  digitalWrite(2, LOW);
+  analogWrite(5, speed);
+  digitalWrite(4, HIGH);
+  analogWrite(6, speed);
+}
+
+void Rotate_Left(int speed) {
+  digitalWrite(2, LOW);
+  analogWrite(5, speed);
+  digitalWrite(4, LOW);
+  analogWrite(6, speed);
+}
+
+void Rotate_Right(int speed) {
+  digitalWrite(2, HIGH);
+  analogWrite(5, speed);
+  digitalWrite(4, HIGH);
+  analogWrite(6, speed);
+}
+
+float checkdistance() {
+  digitalWrite(12, LOW);
+  delayMicroseconds(2);
+  digitalWrite(12, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(12, LOW);
+  float d = pulseIn(13, HIGH, 30000) / 58.00;
+  if (d == 0) d = 400;
+  delay(5);
+  return d;
+}
+
+// =================================================================
+// ================= FUNCIONES DE CONTROL DEL BRAZO ==================
+// =================================================================
+void read_degress() {
+  if (actions_count < 20) {
+    claw_read_degress[actions_count] = myservo1.read();
+    arm_read_degress[actions_count] = myservo2.read();
+    base_read_degress[actions_count] = myservo3.read();
+    actions_count++;
+    auto_count = actions_count;
+    Serial.println(auto_count);
+  }
+}
+
+void auto_do() {
+  Serial.println(F("Ejecutando secuencia grabada del brazo..."));
+  if (auto_count > 0) {
+    memory_action_flag = true;
+  } else {
+    Serial.println(F("No hay secuencia grabada."));
+    return;
+  }
+  for (int repeat = 0; repeat < 2 && memory_action_flag; repeat++) {
+    actions_count = 0;
+    claw_degrees = myservo1.read();
+    arm_degrees = myservo2.read();
+    base_degrees = myservo3.read();
+    for (int i = 0; i < auto_count && memory_action_flag; i++) {
+      while (claw_degrees != claw_read_degress[i] && memory_action_flag) {
+        claw_degrees += (claw_degrees < claw_read_degress[i]) ? 1 : -1;
+        myservo1.write(constrain(claw_degrees, 50, 180));
+        delay(15);
+        wdt_reset();
+        if (Serial.available() && Serial.read() == 's') memory_action_flag = false;
+      }
+      while (arm_degrees != arm_read_degress[i] && memory_action_flag) {
+        arm_degrees += (arm_degrees < arm_read_degress[i]) ? 1 : -1;
+        myservo2.write(constrain(arm_degrees, 30, 150));
+        delay(15);
+        wdt_reset();
+        if (Serial.available() && Serial.read() == 's') memory_action_flag = false;
+      }
+      while (base_degrees != base_read_degress[i] && memory_action_flag) {
+        base_degrees += (base_degrees < base_read_degress[i]) ? 1 : -1;
+        myservo3.write(constrain(base_degrees, 30, 150));
+        delay(15);
+        wdt_reset();
+        if (Serial.available() && Serial.read() == 's') memory_action_flag = false;
+      }
+    }
+  }
+  myservo1.write(90);
+  myservo2.write(0);
+  myservo3.write(90);
+  memory_action_flag = false;
+  actions_count = 0;
+  Serial.println(F("Secuencia completada. Brazo en posición neutral (0°)."));
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+}
+
+void claw_close() {
+  claw_close_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (claw_close_flag) {
+    claw_degrees = min(claw_degrees + 1, 180);
+    myservo1.write(claw_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      claw_close_flag = false;
+      Serial.println(F("Timeout en claw_close"));
+    }
+    if (Serial.available() && Serial.read() == 's') claw_close_flag = false;
+  }
+}
+
+void claw_open() {
+  claw_open_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (claw_open_flag) {
+    claw_degrees = max(claw_degrees - 1, 50);
+    myservo1.write(claw_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      claw_open_flag = false;
+      Serial.println(F("Timeout en claw_open"));
+    }
+    if (Serial.available() && Serial.read() == 's') claw_open_flag = false;
+  }
+}
+
+void arm_up() {
+  arm_forward_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (arm_forward_flag) {
+    arm_degrees = min(arm_degrees + 1, 180);
+    myservo2.write(arm_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      arm_forward_flag = false;
+      Serial.println(F("Timeout en arm_up"));
+    }
+    if (Serial.available() && Serial.read() == 's') arm_forward_flag = false;
+  }
+}
+
+void arm_down() {
+  arm_down_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (arm_down_flag) {
+    arm_degrees = max(arm_degrees - 1, 0);
+    myservo2.write(arm_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      arm_down_flag = false;
+      Serial.println(F("Timeout en arm_down"));
+    }
+    if (Serial.available() && Serial.read() == 's') arm_down_flag = false;
+  }
+}
+
+void arm_base_anticlockwise() {
+  base_anticlockwise_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (base_anticlockwise_flag) {
+    base_degrees = min(base_degrees + 1, 180);
+    myservo3.write(base_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      base_anticlockwise_flag = false;
+      Serial.println(F("Timeout en arm_base_anticlockwise"));
+    }
+    if (Serial.available() && Serial.read() == 's') base_anticlockwise_flag = false;
+  }
+}
+
+void arm_base_clockwise() {
+  base_clockwise_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (base_clockwise_flag) {
+    base_degrees = max(base_degrees - 1, 0);
+    myservo3.write(base_degrees);
+    delay(10);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      base_clockwise_flag = false;
+      Serial.println(F("Timeout en arm_base_clockwise"));
+    }
+    if (Serial.available() && Serial.read() == 's') base_clockwise_flag = false;
+  }
+}
+
+void Move_backward_Function() {
+  backward_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 10000;
+  
+  while (backward_flag) {
+    Move_Backward(speed_car);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      backward_flag = false;
+      Stop();
+      Serial.println(F("Timeout en Move_backward_Function"));
+    }
+    if (Serial.available() && Serial.read() == 'S') {
+      backward_flag = false;
+      Stop();
+    }
+    delay(10);
+  }
+}
+
+void Move_forward_Function() {
+  forward_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 10000;
+  
+  while (forward_flag) {
+    Move_Forward(speed_car);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      forward_flag = false;
+      Stop();
+      Serial.println(F("Timeout en Move_forward_Function"));
+    }
+    if (Serial.available() && Serial.read() == 'S') {
+      forward_flag = false;
+      Stop();
+    }
+    delay(10);
+  }
+}
+
+void Turn_right_Function() {
+  right_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (right_flag) {
+    Rotate_Right(speed_car);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      right_flag = false;
+      Stop();
+      Serial.println(F("Timeout en Turn_right_Function"));
+    }
+    if (Serial.available() && Serial.read() == 'S') {
+      right_flag = false;
+      Stop();
+    }
+    delay(10);
+  }
+}
+
+void Turn_left_Function() {
+  left_flag = true;
+  unsigned long startTime = millis();
+  const unsigned long TIMEOUT = 5000;
+  
+  while (left_flag) {
+    Rotate_Left(speed_car);
+    wdt_reset();
+    
+    if (millis() - startTime > TIMEOUT) {
+      left_flag = false;
+      Stop();
+      Serial.println(F("Timeout en Turn_left_Function"));
+    }
+    if (Serial.available() && Serial.read() == 'S') {
+      left_flag = false;
+      Stop();
+    }
+    delay(10);
+  }
+}
+
+// =================================================================
+// === FUNCIÓN DE DETECCIÓN DE APLAUSO (SIMPLE) ===
+// =================================================================
+bool detectarAplauso() {
+  int sonidoValor = analogRead(SOUND_SENSOR_PIN);
+  
+  if (sonidoValor > SOUND_THRESHOLD && (millis() - ultimoAplauso) > SOUND_DEBOUNCE_TIME) {
+    ultimoAplauso = millis();
+    return true;
+  }
+  return false;
+}
+
+// =================================================================
+// === MODO ALERTA POR BLANCO ===
+// =================================================================
+void modoAlertaBlanco() {
+  Stop();
+  Avoidance_Function_flag = false;
+  modoAlertaBlancoActivo = true;
+  
+  Serial.println(F("⚪ ENTRANDO EN MODO ALERTA POR BLANCO"));
+  
+  strip.clear();
+  strip.show();
+  delay(100);
+  
+  ultimoParpadeo = 0;
+  estadoLed = false;
+  
+  bool melodiaReproducida = false;
+  unsigned long tiempoInicio = millis();
+  const unsigned long TIEMPO_MAXIMO_ALERTA = 5000;
+  
+  while (modoAlertaBlancoActivo && (millis() - tiempoInicio < TIEMPO_MAXIMO_ALERTA)) {
+    wdt_reset();
+    
+    if (!melodiaReproducida) {
+      for (size_t i = 0; i < sizeof(alerta_blanco_melody)/sizeof(alerta_blanco_melody[0]); i++) {
+        if (!modoAlertaBlancoActivo) break;
+        int noteDuration = 1000 / alerta_blanco_durations[i];
+        if (alerta_blanco_melody[i] == 0) {
+          delay(noteDuration * 1.30);
+        } else {
+          tone(BUZZER_PIN, alerta_blanco_melody[i], noteDuration);
+          unsigned long inicioNota = millis();
+          while (millis() - inicioNota < noteDuration * 1.30) {
+            delay(10);
+            wdt_reset();
+          }
+          noTone(BUZZER_PIN);
+        }
+        if (!modoAlertaBlancoActivo) break;
+      }
+      melodiaReproducida = true;
+      ultimoParpadeo = millis();
+    }
+    
+    if (millis() - ultimoParpadeo > 300) {
+      ultimoParpadeo = millis();
+      estadoLed = !estadoLed;
+      uint32_t colorLed = strip.Color(255, 255, 255);
+      
+      if (estadoLed) {
+        strip.fill(colorLed);
+      } else {
+        strip.clear();
+      }
+      strip.show();
+    }
+    
+    delay(50);
+  }
+  
+  Serial.println(F("🔊 Reproduciendo confirmación y retrocediendo..."));
+  noTone(BUZZER_PIN);
+  
+  for (int i = 0; i < 3; i++) {
+    strip.fill(strip.Color(255, 255, 255));
+    strip.show();
+    delay(100);
+    strip.clear();
+    strip.show();
+    delay(100);
+    wdt_reset();
+  }
+  
+  Move_Backward(LOW_SPEED / 2);
+  
+  for (size_t i = 0; i < sizeof(confirmacion_salida_melody)/sizeof(confirmacion_salida_melody[0]); i++) {
+    int noteDuration = 1000 / confirmacion_salida_durations[i];
+    tone(BUZZER_PIN, confirmacion_salida_melody[i], noteDuration);
+    delay(noteDuration * 1.30);
+    noTone(BUZZER_PIN);
+    wdt_reset();
+  }
+  
+  Stop();
+  
+  Serial.println(F("✅ Modo alerta blanco finalizado. Volviendo a exploración..."));
+  
+  modoAlertaBlancoActivo = false;
+  exploracionNeuro();
+}
+
+// =================================================================
+// === NUEVA SUBRUTINA: Following_Function() (CORREGIDA CON SALIDA LIMPIA) ===
+// =================================================================
+void Following_Function() {
+  // Detener cualquier modo activo antes de comenzar
+  if (Avoidance_Function_flag) {
+    Avoidance_Function_flag = false;
+  }
+  if (modoAlertaBlancoActivo) {
+    modoAlertaBlancoActivo = false;
+  }
+  
+  modoFollowingActivo = true;
+  objetoPerdido = false;
+  distanciaFollowing = 0;
+  ultimoDatoFollowing = millis();
+  ultimoMovimientoFollowing = millis();
+  ultimoAplauso = millis(); // Inicializar para detección de aplauso
+  
+  Serial.println(F("\n========================================"));
+  Serial.println(F("🔄 INICIANDO MODO FOLLOWING"));
+  Serial.println(F("   Comando 'S' o un APLAUSO para salir"));
+  Serial.println(F("========================================\n"));
+  
+  strip.fill(strip.Color(0, 0, 255));
+  strip.show();
+  for (int i = 0; i < 3; i++) {
+    tone(BUZZER_PIN, 800 + i * 200, 150);
+    delay(200);
+    noTone(BUZZER_PIN);
+    wdt_reset();
+  }
+  
+  unsigned long ultimoReporteFollowing = 0;
+  const unsigned long INTERVALO_REPORTE_FOLLOWING = 2000;
+  
+  unsigned long tiempoUltimoAvance = 0;
+  unsigned long tiempoUltimoRetroceso = 0;
+  int direccionPrevia = 0;
+  
+  while (modoFollowingActivo) {
+    wdt_reset();
+    
+    // --- DETECCIÓN DE APLAUSO PARA SALIR DEL MODO ---
+    if (detectarAplauso()) {
+      Serial.println(F("👏 ¡APLAUSO DETECTADO! Saliendo del modo following..."));
+      modoFollowingActivo = false;
+      break;
+    }
+    
+    if (newI2CCommand) {
+      procesarComandoI2C();
+    }
+    
+    // Verificar si el objeto se ha perdido
+    if (millis() - ultimoDatoFollowing > 1000) {
+      if (!objetoPerdido) {
+        Serial.println(F("⚠️ ¡OBJETO PERDIDO! Deteniendo..."));
+        objetoPerdido = true;
+        Stop();
+        strip.fill(strip.Color(255, 0, 0));
+        strip.show();
+        tone(BUZZER_PIN, 300, 500);
+        delay(500);
+        noTone(BUZZER_PIN);
+      }
+    } else {
+      if (distanciaFollowing > 0 && !objetoPerdido) {
+        int direccionActual = 0;
+        if (distanciaFollowing > FOLLOWING_DISTANCIA_IDEAL + FOLLOWING_RANGO_MUERTO) {
+          direccionActual = 1;
+          tiempoUltimoAvance = millis();
+        } else if (distanciaFollowing < FOLLOWING_DISTANCIA_IDEAL - FOLLOWING_RANGO_MUERTO) {
+          direccionActual = -1;
+          tiempoUltimoRetroceso = millis();
+        }
+        
+        // DETECCIÓN DE LOOP
+        if (direccionActual == -1 && (millis() - tiempoUltimoAvance > 3000) && 
+            (millis() - tiempoUltimoRetroceso > 3000)) {
+          Serial.println(F("🚨 ¡LOOP DETECTADO! Forzando reinicio de seguimiento..."));
+          Stop();
+          delay(500);
+          Move_Forward(FOLLOWING_VELOCIDAD_MIN);
+          delay(800);
+          Stop();
+          tiempoUltimoAvance = millis();
+          tiempoUltimoRetroceso = millis();
+          ultimoDatoFollowing = millis() - 600;
+        }
+        
+        procesarFollowing();
+      } else if (distanciaFollowing <= 0 && !objetoPerdido) {
+        Stop();
+        strip.fill(strip.Color(128, 0, 128));
+        strip.show();
+      }
+    }
+    
+    if (millis() - ultimoReporteFollowing >= INTERVALO_REPORTE_FOLLOWING) {
+      Serial.print(F("📏 Distancia: ")); 
+      if (distanciaFollowing > 0) {
+        Serial.print(distanciaFollowing);
+        Serial.print(F(" cm | Vel: "));
+        Serial.print(velocidadFollowing);
+        if (objetoPerdido) Serial.print(F(" | OBJETO PERDIDO"));
+        Serial.print(F(" | Datos recientes: "));
+        Serial.print(millis() - ultimoDatoFollowing);
+        Serial.println(F(" ms"));
+      } else {
+        Serial.print(F("---"));
+      }
+      Serial.println();
+      ultimoReporteFollowing = millis();
+    }
+    
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == 'S' || c == 's') {
+        Serial.println(F("🛑 Saliendo de modo following por comando usuario"));
+        modoFollowingActivo = false;
+      }
+      while (Serial.available()) Serial.read();
+    }
+    
+    delay(30);
+  }
+  
+  // --- LIMPIEZA COMPLETA AL SALIR DEL MODO FOLLOWING ---
+  Stop();
+  
+  // Indicadores visuales y sonoros de salida
+  strip.fill(strip.Color(255, 255, 0));
+  strip.show();
+  tone(BUZZER_PIN, 600, 200);
+  delay(200);
+  noTone(BUZZER_PIN);
+  delay(100);
+  strip.clear();
+  strip.show();
+  
+  Serial.println(F("✅ MODO FOLLOWING FINALIZADO"));
+  
+  // --- REINICIAR VARIABLES DE ESTADO PARA EXPLORACIÓN LIMPIA ---
+  // Detener cualquier movimiento pendiente
+  Stop();
+  
+  // Resetear variables de estado
+  objetoPerdido = false;
+  distanciaFollowing = 0;
+  velocidadFollowing = FOLLOWING_VELOCIDAD_BASE;
+  
+  // Asegurar que las banderas estén correctas para la exploración
+  Avoidance_Function_flag = false;  // Se activará dentro de exploracionNeuro()
+  modoAlertaBlancoActivo = false;
+  
+  // Limpiar comandos I2C pendientes
+  newI2CCommand = false;
+  i2cCommand = 0;
+  
+  // Resetear estados de obstáculos
+  abismoRemotoDetectado = false;
+  obstaculoLateralIzq = false;
+  obstaculoLateralDer = false;
+  zonaCongestionada = false;
+  
+  // Pequeña pausa para estabilización
+  delay(500);
+  
+  Serial.println(F("🔄 Iniciando modo exploración autónoma...\n"));
+  
+  // Iniciar exploración autónoma
+  exploracionNeuro();
+}
+
+// =================================================================
+// === PROCESAR DATOS DE FOLLOWING Y MOVER EL ROBOT ===
+// =================================================================
+void procesarFollowing() {
+  bool datosRecientes = (millis() - ultimoDatoFollowing < 500);
+  
+  if (!datosRecientes) {
+    Stop();
+    strip.fill(strip.Color(128, 0, 128));
+    strip.show();
+    return;
+  }
+  
+  if (distanciaFollowing <= 0 || distanciaFollowing > MAX_TARGET_DISTANCE) {
+    Stop();
+    strip.fill(strip.Color(128, 0, 128));
+    strip.show();
+    return;
+  }
+  
+  int diferencia = distanciaFollowing - FOLLOWING_DISTANCIA_IDEAL;
+  int absDiferencia = abs(diferencia);
+  
+  ultimoMovimientoFollowing = millis();
+  
+  if (absDiferencia <= FOLLOWING_RANGO_MUERTO) {
+    Stop();
+    velocidadFollowing = 0;
+    strip.fill(strip.Color(0, 255, 0));
+    strip.show();
+  } 
+  else if (diferencia > 0) {
+    velocidadFollowing = map(absDiferencia, 
+                              FOLLOWING_RANGO_MUERTO + 1, 100, 
+                              FOLLOWING_VELOCIDAD_MIN, FOLLOWING_VELOCIDAD_MAX);
+    velocidadFollowing = constrain(velocidadFollowing, FOLLOWING_VELOCIDAD_MIN, FOLLOWING_VELOCIDAD_MAX);
+    
+    Move_Forward(velocidadFollowing);
+    strip.fill(strip.Color(0, 0, 255));
+    strip.show();
+  } 
+  else {
+    velocidadFollowing = map(absDiferencia, 
+                              FOLLOWING_RANGO_MUERTO + 1, 100, 
+                              FOLLOWING_VELOCIDAD_MIN, FOLLOWING_VELOCIDAD_MAX);
+    velocidadFollowing = constrain(velocidadFollowing, FOLLOWING_VELOCIDAD_MIN, FOLLOWING_VELOCIDAD_MAX);
+    
+    Move_Backward(velocidadFollowing);
+    strip.fill(strip.Color(255, 165, 0));
+    strip.show();
+  }
+}
+
+// =================================================================
+// === FUNCIONES DE REPRODUCCIÓN DE MELODÍAS ===
+// =================================================================
+void playTune(const int melody[], const int noteDurations[], int melodySize) {
+  for (int i = 0; i < melodySize; i++) {
+    wdt_reset();
+    if (melody[i] == 0) {
+      delay(1000 / noteDurations[i] * 1.30);
+    } else {
+      int noteDuration = 1000 / noteDurations[i];
+      tone(BUZZER_PIN, melody[i], noteDuration);
+      delay(noteDuration * 1.30);
+      noTone(BUZZER_PIN);
+    }
+  }
+}
+
+void colorWipe(uint32_t c, uint8_t wait) {
+  for (uint16_t i = 0; i < strip.numPixels(); i++) {
+    strip.setPixelColor(i, c);
+    strip.show();
+    delay(wait);
+    wdt_reset();
+  }
+}
+
+void rainbow(uint8_t wait) {
+  for (uint16_t j = 0; j < 256; j++) {
+    for (uint16_t i = 0; i < strip.numPixels(); i++) {
+      strip.setPixelColor(i, Wheel((i + j) & 255));
+    }
+    strip.show();
+    delay(wait);
+    wdt_reset();
+  }
+}
+
+void theaterChase(uint32_t c, uint8_t wait) {
+  for (int j = 0; j < 10; j++) {
+    for (int q = 0; q < 3; q++) {
+      for (uint16_t i = 0; i < strip.numPixels(); i = i + 3) {
+        strip.setPixelColor(i + q, c);
+      }
+      strip.show();
+      delay(wait);
+      for (uint16_t i = 0; i < strip.numPixels(); i = i + 3) {
+        strip.setPixelColor(i + q, 0);
+      }
+      wdt_reset();
+    }
+  }
+}
+
+uint32_t Wheel(byte WheelPos) {
+  WheelPos = 255 - WheelPos;
+  if (WheelPos < 85) return strip.Color(255 - WheelPos * 3, 0, WheelPos * 3);
+  if (WheelPos < 170) {
+    WheelPos -= 85;
+    return strip.Color(0, WheelPos * 3, 255 - WheelPos * 3);
+  }
+  WheelPos -= 170;
+  return strip.Color(WheelPos * 3, 255 - WheelPos * 3, 0);
+}
+
+void policeLights() {
+  colorWipe(strip.Color(255, 0, 0), 50);
+  delay(300);
+  colorWipe(strip.Color(0, 0, 255), 50);
+  delay(300);
+  wdt_reset();
+}
+
+void sparkle(uint32_t c, int count) {
+  for (int i = 0; i < count; i++) {
+    int pixel = random(NUMPIXELS);
+    strip.setPixelColor(pixel, c);
+    strip.show();
+    delay(50);
+    strip.setPixelColor(pixel, 0);
+    strip.show();
+    delay(50);
+    wdt_reset();
+  }
+}
+
+void meteorEffect(uint32_t c, uint8_t wait) {
+  for (int i = 0; i < NUMPIXELS * 4; i++) {
+    for (int j = 0; j < NUMPIXELS; j++) {
+      if (random(10) > 5) {
+        strip.setPixelColor(j, c);
+      } else {
+        strip.setPixelColor(j, 0);
+      }
+    }
+    strip.show();
+    delay(wait);
+    wdt_reset();
+  }
+}
+
+// =================================================================
+// === FUNCIONES DE COMUNICACIÓN I2C MEJORADAS ===
+// =================================================================
+void receiveI2C(int byteCount) {
+  (void)byteCount;
+  
+  if (Wire.available()) {
+    i2cCommand = Wire.read();
+    
+    if (i2cCommand == CMD_PING) {
+      lastI2CReceive = millis();
+      ultimoComandoMaestro = millis();
+      maestroPresente = true;
+      while (Wire.available() > 0) Wire.read();
+      return;
+    }
+    
+    if (i2cCommand == CMD_FOLLOWING_DATA || 
+        i2cCommand == CMD_FOLLOWING_DEMASIADO_CERCA || 
+        i2cCommand == CMD_FOLLOWING_DEMASIADO_LEJOS) {
+      
+      if (Wire.available() >= 2) {
+        byte msb = Wire.read();
+        byte lsb = Wire.read();
+        int valor = (msb << 8) | lsb;
+        
+        distanciaFollowing = valor;
+        ultimoDatoFollowing = millis();
+        objetoPerdido = false;
+        
+        newI2CCommand = true;
+      }
+    } else {
+      newI2CCommand = true;
+    }
+    
+    lastI2CReceive = millis();
+    ultimoComandoMaestro = millis();
+    maestroPresente = true;
+    while (Wire.available() > 0) Wire.read();
+  }
+}
+
+void requestEvent() {
+  if (modoFollowingActivo) {
+    Wire.write(CMD_ESCLAVO_FOLLOWING_ACTIVO);
+  } else {
+    Wire.write(CMD_ESCLAVO_FOLLOWING_INACTIVO);
+  }
+}
+
+// =================================================================
+// === FUNCIONES MEJORADAS DE NAVEGACIÓN ULTRASÓNICA ===
+// =================================================================
+void registrarObstaculoUltrasonico() {
+  obstacleTimestamps[obstacleIndex] = millis();
+  obstacleIndex = (obstacleIndex + 1) % MAX_OBSTACLE_HISTORY;
+  lastObstacleTime = millis();
+  
+  obstacleCount = 0;
+  recentObstacleCount = 0;
+  unsigned long now = millis();
+  for(int i = 0; i < MAX_OBSTACLE_HISTORY; i++) {
+    if(obstacleTimestamps[i] > 0 && (now - obstacleTimestamps[i]) < OBSTACLE_TIME_WINDOW) {
+      obstacleCount++;
+      if ((now - obstacleTimestamps[i]) < 3000) {
+        recentObstacleCount++;
+      }
+    }
+  }
+  
+  if (obstacleCount >= CONGESTION_THRESHOLD && !zonaCongestionada) {
+    zonaCongestionada = true;
+    entradaZonaCongestionada = millis();
+    Serial.println(F("⚠️ ZONA CONGESTIONADA DETECTADA - Reduciendo velocidad"));
+    emotionalState = 2;
+    speedReduced = true;
+    speedReductionStart = millis();
+  } else if (obstacleCount < CONGESTION_THRESHOLD - 3 && zonaCongestionada) {
+    zonaCongestionada = false;
+    Serial.println(F("✅ Zona despejada - Recuperando velocidad normal"));
+    emotionalState = 3;
+  }
+  
+  if (recentObstacleCount >= 3) {
+    emotionalState = 4;
+  } else if (obstacleCount >= 5) {
+    emotionalState = 2;
+  } else if (obstacleCount >= 2) {
+    emotionalState = 1;
+  } else {
+    emotionalState = 3;
+  }
+}
+
+int calcularVelocidadAdaptativa() {
+  int baseSpeed;
+  
+  if (zonaCongestionada) {
+    baseSpeed = CAUTIOUS_SPEED;
+  } else {
+    switch(emotionalState) {
+      case 4: baseSpeed = LOW_SPEED / 2; break;
+      case 2: baseSpeed = CAUTIOUS_SPEED; break;
+      case 1: baseSpeed = MEDIUM_SPEED - 30; break;
+      case 3: baseSpeed = CONFIDENCE_SPEED; break;
+      default: baseSpeed = MEDIUM_SPEED;
+    }
+  }
+  
+  float factor = 1.0;
+  if (recentObstacleCount > 0) {
+    factor = 1.0 - (recentObstacleCount * 0.15);
+    factor = max(factor, 0.4);
+  }
+  
+  int finalSpeed = (int)(baseSpeed * factor);
+  return max(finalSpeed, MIN_SPEED);
+}
+
+int calcularDuracionGiro() {
+  switch(emotionalState) {
+    case 4: return TURN_DURATION_90_DEG + 200;
+    case 2: return TURN_DURATION_90_DEG + 100;
+    case 1: return TURN_DURATION_90_DEG;
+    case 3: return TURN_DURATION_90_DEG - 100;
+    default: return TURN_DURATION_90_DEG;
+  }
+}
+
+uint32_t getEmotionColor() {
+  switch (emotionalState) {
+    case 4: return strip.Color(255, 0, 255);
+    case 2: return strip.Color(255, 0, 0);
+    case 1: return strip.Color(255, 165, 0);
+    case 3: return strip.Color(0, 255, 0);
+    default: return strip.Color(0, 0, 255);
+  }
+}
+
+void anunciarEstadoEmocional() {
+  static unsigned long ultimoAnuncio = 0;
+  const unsigned long INTERVALO_ANUNCIO = 3000;
+  
+  if(millis() - ultimoAnuncio < INTERVALO_ANUNCIO) return;
+  ultimoAnuncio = millis();
+  
+  switch(emotionalState) {
+    case 4:
+      tone(BUZZER_PIN, 400, 200);
+      delay(210);
+      tone(BUZZER_PIN, 300, 300);
+      strip.fill(strip.Color(255, 0, 0));
+      strip.show();
+      break;
+    case 2:
+      tone(BUZZER_PIN, 600, 150);
+      strip.fill(strip.Color(255, 100, 0));
+      strip.show();
+      break;
+    case 1:
+      tone(BUZZER_PIN, 800, 100);
+      strip.fill(strip.Color(255, 255, 0));
+      strip.show();
+      break;
+    case 3:
+      tone(BUZZER_PIN, 1000, 50);
+      strip.fill(strip.Color(0, 255, 0));
+      strip.show();
+      break;
+  }
+  delay(100);
+  noTone(BUZZER_PIN);
+  wdt_reset();
+}
+
+// =================================================================
+// === NEUROCHAT LITE - FUNCIONES AUXILIARES ===
+// =================================================================
+void logDanger(byte type) {
+  dangerLog[eventIndex].type = type;
+  dangerLog[eventIndex].timestamp = millis();
+  eventIndex = (eventIndex + 1) % MAX_EVENTS;
+
+  int recent = countRecentDangers(WINDOW_MS);
+  
+  if (recent >= 5) emotionalState = 4;
+  else if (recent >= 3) emotionalState = 2;
+  else if (recent >= 1) emotionalState = 1;
+  else emotionalState = 3;
+}
+
+int countRecentDangers(unsigned long window) {
+  unsigned long now = millis();
+  int count = 0;
+  for (int i = 0; i < MAX_EVENTS; i++) {
+    if (dangerLog[i].timestamp > 0 && (now - dangerLog[i].timestamp) < window) {
+      count++;
+    }
+  }
+  return count + obstacleCount;
+}
+
+// =================================================================
+// === FUNCIÓN: ESCANEO EN 5 POSICIONES ===
+// =================================================================
+int escanear5Posiciones() {
+  Serial.println(F("🔍 ESCANEANDO 5 POSICIONES..."));
+  
+  float distancias[5];
+  int mejorDireccion = 0;
+  float mejorDistancia = 0;
+  int velocidadScan = MEDIUM_SPEED;
+  
+  distancias[0] = checkdistance();
+  Serial.print(F("Centro: ")); Serial.print(distancias[0]); Serial.println(F(" cm"));
+  mejorDistancia = distancias[0];
+  
+  Rotate_Right(velocidadScan);
+  delay(TURN_DURATION_45_DEG);
+  Stop();
+  delay(100);
+  wdt_reset();
+  distancias[1] = checkdistance();
+  Serial.print(F("45° derecha: ")); Serial.print(distancias[1]); Serial.println(F(" cm"));
+  if (distancias[1] > mejorDistancia && distancias[1] > OBSTACLE_DISTANCE) {
+    mejorDistancia = distancias[1];
+    mejorDireccion = 1;
+  }
+  
+  Rotate_Right(velocidadScan);
+  delay(TURN_DURATION_45_DEG);
+  Stop();
+  delay(100);
+  wdt_reset();
+  distancias[2] = checkdistance();
+  Serial.print(F("90° derecha: ")); Serial.print(distancias[2]); Serial.println(F(" cm"));
+  if (distancias[2] > mejorDistancia && distancias[2] > OBSTACLE_DISTANCE) {
+    mejorDistancia = distancias[2];
+    mejorDireccion = 2;
+  }
+  
+  Rotate_Left(velocidadScan);
+  delay(TURN_DURATION_90_DEG * 2);
+  Stop();
+  delay(100);
+  wdt_reset();
+  distancias[3] = checkdistance();
+  Serial.print(F("90° izquierda: ")); Serial.print(distancias[3]); Serial.println(F(" cm"));
+  if (distancias[3] > mejorDistancia && distancias[3] > OBSTACLE_DISTANCE) {
+    mejorDistancia = distancias[3];
+    mejorDireccion = 3;
+  }
+  
+  Rotate_Right(velocidadScan);
+  delay(TURN_DURATION_45_DEG);
+  Stop();
+  delay(100);
+  wdt_reset();
+  distancias[4] = checkdistance();
+  Serial.print(F("45° izquierda: ")); Serial.print(distancias[4]); Serial.println(F(" cm"));
+  if (distancias[4] > mejorDistancia && distancias[4] > OBSTACLE_DISTANCE) {
+    mejorDistancia = distancias[4];
+    mejorDireccion = 4;
+  }
+  
+  Rotate_Right(velocidadScan);
+  delay(TURN_DURATION_45_DEG);
+  Stop();
+  delay(100);
+  wdt_reset();
+  
+  Serial.print(F("Mejor dirección: "));
+  switch(mejorDireccion) {
+    case 0: Serial.println(F("CENTRO")); break;
+    case 1: Serial.println(F("45° DERECHA")); break;
+    case 2: Serial.println(F("90° DERECHA")); break;
+    case 3: Serial.println(F("90° IZQUIERDA")); break;
+    case 4: Serial.println(F("45° IZQUIERDA")); break;
+  }
+  Serial.print(F("Distancia: ")); Serial.print(mejorDistancia); Serial.println(F(" cm"));
+  
+  return mejorDireccion;
+}
+
+// =================================================================
+// === FUNCIÓN MEJORADA: Dynamic_Presentation_Function() ===
+// =================================================================
+void Dynamic_Presentation_Function() {
+  Anti_drop_Function_flag = true;
+  Serial.println(F("🎭 INICIANDO GRAN PRESENTACIÓN DINÁMICA - ESPECTÁCULO CÓSMICO 🎭"));
+  
+  for (int i = 0; i < 3; i++) {
+    strip.fill(strip.Color(255, 0, 0)); strip.show(); tone(BUZZER_PIN, 100, 200); delay(200);
+    strip.fill(strip.Color(0, 255, 0)); strip.show(); tone(BUZZER_PIN, 200, 200); delay(200);
+    strip.fill(strip.Color(0, 0, 255)); strip.show(); tone(BUZZER_PIN, 300, 200); delay(200);
+    wdt_reset();
+  }
+  
+  Serial.println(F("🌟 Fase 1: Ascenso de la estrella"));
+  for (int i = 0; i < 3; i++) {
+    for (int b = 0; b < 255; b += 5) {
+      strip.setPixelColor(i, strip.Color(b, b, b));
+      strip.show();
+      delay(10);
+      wdt_reset();
+    }
+  }
+  delay(500);
+  
+  Serial.println(F("🤖 Fase 2: Danza mecánica"));
+  for (int i = 0; i < 4; i++) {
+    myservo1.write(50); delay(200);
+    myservo1.write(180); delay(200);
+    myservo2.write(60); delay(200);
+    myservo2.write(100); delay(200);
+    myservo3.write(45); delay(200);
+    myservo3.write(135); delay(200);
+    wdt_reset();
+  }
+  myservo1.write(90);
+  myservo2.write(0);
+  myservo3.write(90);
+  delay(500);
+  
+  Serial.println(F("🌀 Fase 3: Torbellino de colores"));
+  Rotate_Right(180);
+  for (int i = 0; i < 24; i++) {
+    strip.fill(Wheel((i * 10) % 255));
+    strip.show();
+    delay(100);
+    wdt_reset();
+  }
+  Stop();
+  
+  Rotate_Left(180);
+  for (int i = 0; i < 24; i++) {
+    strip.fill(Wheel((i * 10 + 128) % 255));
+    strip.show();
+    delay(100);
+    wdt_reset();
+  }
+  Stop();
+  
+  Serial.println(F("☄️ Fase 4: Lluvia de meteoritos"));
+  meteorEffect(strip.Color(255, 100, 0), 30);
+  
+  Serial.println(F("🚀 Fase 5: Impulso espacial"));
+  Move_Forward(100);
+  for (int i = 0; i < 8; i++) {
+    strip.fill(strip.Color(0, 255, 255));
+    strip.show();
+    delay(100);
+    strip.fill(strip.Color(255, 0, 255));
+    strip.show();
+    delay(100);
+    wdt_reset();
+  }
+  Stop();
+  
+  Move_Backward(100);
+  for (int i = 0; i < 8; i++) {
+    strip.fill(strip.Color(255, 255, 0));
+    strip.show();
+    delay(100);
+    strip.fill(strip.Color(255, 0, 0));
+    strip.show();
+    delay(100);
+    wdt_reset();
+  }
+  Stop();
+  
+  Serial.println(F("🦀 Fase 6: Danza del cangrejo"));
+  for (int i = 0; i < 6; i++) {
+    myservo1.write(50);
+    strip.fill(strip.Color(255, 0, 0));
+    strip.show();
+    delay(200);
+    myservo1.write(180);
+    strip.fill(strip.Color(0, 255, 0));
+    strip.show();
+    delay(200);
+    wdt_reset();
+  }
+  myservo1.write(90);
+  
+  Serial.println(F("🎵 Fase 7: Gran Finale"));
+  strip.fill(strip.Color(255, 255, 255));
+  strip.show();
+  
+  for (size_t i = 0; i < sizeof(finale_melody)/sizeof(finale_melody[0]); i++) {
+    wdt_reset();
+    if (finale_melody[i] == 0) {
+      delay(1000 / finale_durations[i] * 1.30);
+    } else {
+      int noteDuration = 1000 / finale_durations[i];
+      tone(BUZZER_PIN, finale_melody[i], noteDuration);
+      
+      for (int j = 0; j < NUMPIXELS; j++) {
+        strip.setPixelColor(j, Wheel((finale_melody[i] / 10 + j * 50) % 255));
+      }
+      strip.show();
+      
+      delay(noteDuration * 1.30);
+      noTone(BUZZER_PIN);
+    }
+  }
+  
+  Serial.println(F("✨ APOTEOSIS FINAL ✨"));
+  for (int i = 0; i < 3; i++) {
+    strip.fill(strip.Color(255, 255, 255));
+    strip.show();
+    tone(BUZZER_PIN, 2000, 300);
+    delay(300);
+    strip.fill(strip.Color(0, 0, 0));
+    strip.show();
+    delay(200);
+    wdt_reset();
+  }
+  
+  Rotate_Right(200);
+  for (int i = 0; i < 12; i++) {
+    strip.fill(Wheel((i * 20) % 255));
+    strip.show();
+    delay(150);
+    wdt_reset();
+  }
+  Stop();
+  
+  for (int i = 3; i > 0; i--) {
+    strip.fill(strip.Color(0, 0, 255 / i));
+    strip.show();
+    tone(BUZZER_PIN, 500 * i, 200);
+    delay(300);
+    wdt_reset();
+  }
+  
+  noTone(BUZZER_PIN);
+  strip.clear(); strip.show();
+  
+  Serial.println(F("✅ PRESENTACIÓN DINÁMICA FINALIZADA - ¡BRAVO!"));
+  Anti_drop_Function_flag = false;
+  delay(1000);
+  
+  Serial.println(F("🔄 Transicionando a modo exploración..."));
+  exploracionNeuro();
+}
+
+// =================================================================
+// === FUNCIÓN DE MODO ENTRETENIMIENTO ===
+// =================================================================
+void playMelodyWithLights(const int melody[], const int noteDurations[], int melodySize, const __FlashStringHelper* melodyName, int lightEffect) {
+  Serial.print(F("🎵 Tocando: ")); 
+  Serial.println(melodyName);
+  
+  for (int i = 0; i < melodySize; i++) {
+    wdt_reset();
+    
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == 'S') {
+        Line_tracking_Function_flag = false;
+        noTone(BUZZER_PIN);
+        strip.clear(); 
+        strip.show();
+        return;
+      }
+    }
+    
+    switch (lightEffect) {
+      case 1: strip.fill(strip.Color(150, 0, 0)); break;
+      case 2: strip.fill((i % 2 == 0) ? strip.Color(0, 150, 0) : strip.Color(0, 0, 150)); break;
+      case 3:
+        for (uint16_t j = 0; j < strip.numPixels(); j++) {
+          strip.setPixelColor(j, Wheel((j * 10 + i * 20) & 255));
+        }
+        break;
+      case 4: strip.fill((i % 3 == 0) ? strip.Color(255, 255, 255) : strip.Color(200, 0, 0)); break;
+      case 5:
+        strip.setPixelColor(0, strip.Color(255, 100, 0));
+        strip.setPixelColor(1, strip.Color(0, 255, 255));
+        strip.setPixelColor(2, strip.Color(255, 0, 100));
+        break;
+      case 6: strip.fill((i % 4 < 2) ? strip.Color(255, 255, 0) : strip.Color(0, 0, 0)); break;
+      case 7:
+        for (int j = 0; j < NUMPIXELS; j++) {
+          strip.setPixelColor(j, Wheel((i * 10 + j * 30) % 256));
+        }
+        break;
+    }
+    
+    strip.show();
+    
+    if (melody[i] == 0) {
+      delay(1000 / noteDurations[i] * 1.30);
+    } else {
+      int noteDuration = 1000 / noteDurations[i];
+      tone(BUZZER_PIN, melody[i], noteDuration);
+      delay(noteDuration * 1.30);
+      noTone(BUZZER_PIN);
+    }
+    
+    strip.clear(); 
+    strip.show(); 
+    delay(20);
+  }
+}
+
+void Entertainment_Mode_Function() {
+  Line_tracking_Function_flag = true;
+  Serial.println(F("🎪 MODO ENTRETENIMIENTO ACTIVADO... ¡QUE LA FUERZA TE ACOMPAÑE!"));
+  
+  playMelodyWithLights(imperial_melody, imperial_durations, sizeof(imperial_melody)/sizeof(int), F("Marcha Imperial"), 1);
+  if (!Line_tracking_Function_flag) goto fin_entretenimiento;
+  delay(1000);
+  wdt_reset();
+  
+  playMelodyWithLights(star_wars_melody, star_wars_durations, sizeof(star_wars_melody)/sizeof(int), F("Star Wars - Una Nueva Esperanza"), 3);
+  if (!Line_tracking_Function_flag) goto fin_entretenimiento;
+  delay(1000);
+  wdt_reset();
+  
+  playMelodyWithLights(imperial_attack_melody, imperial_attack_durations, sizeof(imperial_attack_melody)/sizeof(int), F("Imperial Attack"), 4);
+  if (!Line_tracking_Function_flag) goto fin_entretenimiento;
+  delay(1000);
+  wdt_reset();
+  
+  playMelodyWithLights(cantina_melody, cantina_durations, sizeof(cantina_melody)/sizeof(int), F("Cantina Band"), 5);
+  if (!Line_tracking_Function_flag) goto fin_entretenimiento;
+  delay(1000);
+  wdt_reset();
+  
+  playMelodyWithLights(pacman_melody, pacman_durations, sizeof(pacman_melody)/sizeof(int), F("Pac-Man Theme"), 6);
+  if (!Line_tracking_Function_flag) goto fin_entretenimiento;
+  delay(1000);
+  wdt_reset();
+  
+  playMelodyWithLights(undertale_melody, undertale_durations, sizeof(undertale_melody)/sizeof(int), F("Undertale - Megalovania Snippet"), 7);
+  
+fin_entretenimiento:
+  Stop(); 
+  strip.clear(); 
+  strip.show();
+  Serial.println(F("✅ Modo Entretenimiento finalizado."));
+  
+  tone(BUZZER_PIN, 1800, 150); delay(160);
+  noTone(BUZZER_PIN);
+  tone(BUZZER_PIN, 1200, 250);
+  colorWipe(strip.Color(255, 255, 0), 50);
+  delay(400);
+  noTone(BUZZER_PIN);
+  strip.clear(); 
+  strip.show(); 
+  delay(250);
+  
+  Serial.println(F("🔄 Transicionando a modo exploración..."));
+  exploracionNeuro();
+}
+
+// =================================================================
+// === FUNCIÓN PRINCIPAL MEJORADA: exploracionNeuro() ===
+// === CON INICIALIZACIÓN LIMPIA Y PROCESAMIENTO DE ALERTA CENTINELA ===
+// =================================================================
+void exploracionNeuro() {
+  // Asegurar que la bandera de exploración esté activa
+  Avoidance_Function_flag = true;
+  
+  // Resetear estados de obstáculos para comenzar limpio
+  abismoRemotoDetectado = false;
+  obstaculoLateralIzq = false;
+  obstaculoLateralDer = false;
+  zonaCongestionada = false;
+  
+  // Detener cualquier movimiento residual
+  Stop();
+  
+  Serial.println(F("🧠 MODO EXPLORACIÓN COGNITIVA MEJORADO ACTIVADO"));
+  
+  static bool initialized = false;
+  if (!initialized) {
+    for (int i = 0; i < MAX_EVENTS; i++) dangerLog[i].timestamp = 0;
+    for (int i = 0; i < MAX_OBSTACLE_HISTORY; i++) obstacleTimestamps[i] = 0;
+    initialized = true;
+  }
+  
+  unsigned long ultimoReporte = millis();
+  const unsigned long INTERVALO_REPORTE = 5000;
+  unsigned long ultimoEscaneo = 0;
+  const unsigned long INTERVALO_ESCANEO = 3000;
+  
+  // Pequeña pausa inicial para estabilización de sensores
+  delay(100);
+  
+  while (Avoidance_Function_flag) {
+    wdt_reset();
+    
+    // --- NUEVO: PROCESAR ALERTA DEL CENTINELA ---
+    if (alertaCentinelaPendiente) {
+      alertaCentinelaPendiente = false;
+      
+      Serial.println(F("🔴 EJECUTANDO PROTOCOLO DE EVASIÓN POR ALERTA CENTINELA"));
+      
+      // 1. Detener el robot inmediatamente
+      Stop();
+      strip.fill(strip.Color(255, 0, 0));  // Rojo indicando alerta
+      strip.show();
+      
+      // 2. Permanecer detenido 1 segundo
+      delay(1000);
+      
+      // 3. Retroceder un poco
+      Serial.println(F("↩️ Retrocediendo..."));
+      Move_Backward(CAUTIOUS_SPEED);
+      delay(500);
+      Stop();
+      
+      // 4. Girar aleatoriamente (izquierda o derecha)
+      Serial.println(F("🔄 Girando aleatoriamente..."));
+      if (random(2) == 0) {
+        Rotate_Left(MEDIUM_SPEED);
+      } else {
+        Rotate_Right(MEDIUM_SPEED);
+      }
+      delay(TURN_DURATION_90_DEG);
+      Stop();
+      
+      // 5. Pequeña pausa antes de continuar
+      delay(200);
+      strip.fill(getEmotionColor());
+      strip.show();
+      
+      Serial.println(F("✅ Protocolo de evasión completado. Continuando exploración..."));
+      
+      // Saltar al siguiente ciclo para no procesar más lógica en este mismo ciclo
+      continue;
+    }
+    // --- FIN PROCESAMIENTO ALERTA ---
+    
+    if (newI2CCommand) {
+      procesarComandoI2C();
+    }
+    
+    if (millis() - ultimoComandoMaestro > 5000) {
+      if (maestroPresente) {
+        Serial.println(F("⚠️ MAESTRO NO RESPONDE - Operando en modo autónomo"));
+        maestroPresente = false;
+      }
+    }
+    
+    Left_Tra_Value = digitalRead(7);
+    Center_Tra_Value = digitalRead(8);
+    Right_Tra_Value = digitalRead(A1);
+    
+    distance = checkdistance();
+    
+    if (Left_Tra_Value == Black_Line || 
+        Right_Tra_Value == Black_Line || 
+        Center_Tra_Value == Black_Line ||
+        abismoRemotoDetectado) {
+      
+      Serial.println(F("⚠️ ¡ABISMO DETECTADO!"));
+      logDanger(1);
+      
+      tone(BUZZER_PIN, 2200, 100);
+      strip.fill(strip.Color(255, 0, 0));
+      strip.show();
+      
+      Stop();
+      delay(50);
+      
+      int velocidadEscape = calcularVelocidadAdaptativa();
+      velocidadEscape = (int)(velocidadEscape * ESCAPE_SPEED_BOOST);
+      velocidadEscape = constrain(velocidadEscape, MIN_SPEED, HIGH_SPEED);
+      
+      Serial.print(F("🚀 Velocidad de escape ajustada: "));
+      Serial.print(velocidadEscape);
+      Serial.print(F(" (desde velocidad base: "));
+      Serial.print(calcularVelocidadAdaptativa() / ESCAPE_SPEED_BOOST);
+      Serial.println(F(")"));
+      
+      Serial.println(F("↩️ Retrocediendo con máxima urgencia..."));
+      Move_Backward(velocidadEscape);
+      delay(400);
+      Stop();
+      
+      if ((Left_Tra_Value == Black_Line && Right_Tra_Value != Black_Line) || obstaculoLateralIzq) {
+        Serial.println(F("↪️ Girando a la DERECHA"));
+        Rotate_Right(velocidadEscape);
+        delay(calcularDuracionGiro());
+      } else if ((Right_Tra_Value == Black_Line && Left_Tra_Value != Black_Line) || obstaculoLateralDer) {
+        Serial.println(F("↩️ Girando a la IZQUIERDA"));
+        Rotate_Left(velocidadEscape);
+        delay(calcularDuracionGiro());
+      } else {
+        if (random(2) == 0) {
+          Rotate_Right(velocidadEscape);
+        } else {
+          Rotate_Left(velocidadEscape);
+        }
+        delay(calcularDuracionGiro() * 1.2);
+      }
+      Stop();
+      
+      abismoRemotoDetectado = false;
+      continue;
+    }
+    
+    if (distance < DANGER_DISTANCE) {
+      Serial.println(F("🚨 ¡OBSTÁCULO INMINENTE!"));
+      registrarObstaculoUltrasonico();
+      logDanger(2);
+      
+      Stop();
+      
+      Move_Backward(calcularVelocidadAdaptativa());
+      delay(300);
+      Stop();
+      
+      if (obstaculoLateralIzq && !obstaculoLateralDer) {
+        Serial.println(F("↪️ Girando DERECHA (izquierda bloqueada)"));
+        Rotate_Right(calcularVelocidadAdaptativa());
+        delay(calcularDuracionGiro() * 1.2);
+      } else if (obstaculoLateralDer && !obstaculoLateralIzq) {
+        Serial.println(F("↩️ Girando IZQUIERDA (derecha bloqueada)"));
+        Rotate_Left(calcularVelocidadAdaptativa());
+        delay(calcularDuracionGiro() * 1.2);
+      } else {
+        float leftDist = 0, rightDist = 0;
+        Rotate_Left(calcularVelocidadAdaptativa());
+        delay(TURN_DURATION_45_DEG);
+        Stop();
+        leftDist = checkdistance();
+        
+        Rotate_Right(calcularVelocidadAdaptativa());
+        delay(TURN_DURATION_90_DEG);
+        Stop();
+        rightDist = checkdistance();
+        
+        Rotate_Left(calcularVelocidadAdaptativa());
+        delay(TURN_DURATION_45_DEG);
+        Stop();
+        
+        if (leftDist > rightDist) {
+          Serial.println(F("↩️ Girando IZQUIERDA (más espacio)"));
+          Rotate_Left(calcularVelocidadAdaptativa());
+        } else {
+          Serial.println(F("↪️ Girando DERECHA (más espacio)"));
+          Rotate_Right(calcularVelocidadAdaptativa());
+        }
+        delay(calcularDuracionGiro());
+      }
+      Stop();
+      
+      continue;
+    }
+    
+    if (distance < OBSTACLE_DISTANCE) {
+      Serial.print(F("🚧 Obstáculo frontal: "));
+      Serial.print(distance);
+      Serial.println(F(" cm"));
+      
+      registrarObstaculoUltrasonico();
+      logDanger(2);
+      anunciarEstadoEmocional();
+      
+      if (zonaCongestionada || obstacleCount >= 5) {
+        Serial.println(F("🔄 Zona congestionada - maniobra lenta"));
+        Stop();
+        
+        if (millis() - ultimoEscaneo > INTERVALO_ESCANEO) {
+          int mejorDir = escanear5Posiciones();
+          ultimoEscaneo = millis();
+          
+          switch(mejorDir) {
+            case 0:
+              Move_Forward(CAUTIOUS_SPEED);
+              delay(600);
+              break;
+            case 1:
+              Rotate_Right(CAUTIOUS_SPEED);
+              delay(TURN_DURATION_45_DEG);
+              Move_Forward(CAUTIOUS_SPEED);
+              delay(800);
+              break;
+            case 2:
+              Rotate_Right(CAUTIOUS_SPEED);
+              delay(TURN_DURATION_90_DEG);
+              Move_Forward(CAUTIOUS_SPEED);
+              delay(1000);
+              break;
+            case 3:
+              Rotate_Left(CAUTIOUS_SPEED);
+              delay(TURN_DURATION_90_DEG);
+              Move_Forward(CAUTIOUS_SPEED);
+              delay(1000);
+              break;
+            case 4:
+              Rotate_Left(CAUTIOUS_SPEED);
+              delay(TURN_DURATION_45_DEG);
+              Move_Forward(CAUTIOUS_SPEED);
+              delay(800);
+              break;
+          }
+        } else {
+          Stop();
+          Move_Backward(CAUTIOUS_SPEED);
+          delay(200);
+          if (random(2) == 0) {
+            Rotate_Right(CAUTIOUS_SPEED);
+          } else {
+            Rotate_Left(CAUTIOUS_SPEED);
+          }
+          delay(calcularDuracionGiro() * 0.8);
+        }
+      } else {
+        Stop();
+        Move_Backward(calcularVelocidadAdaptativa());
+        delay(200);
+        
+        if (obstaculoLateralIzq && !obstaculoLateralDer) {
+          Rotate_Right(calcularVelocidadAdaptativa());
+          delay(calcularDuracionGiro());
+        } else if (obstaculoLateralDer && !obstaculoLateralIzq) {
+          Rotate_Left(calcularVelocidadAdaptativa());
+          delay(calcularDuracionGiro());
+        } else {
+          if (random(2) == 0) {
+            Rotate_Right(calcularVelocidadAdaptativa());
+          } else {
+            Rotate_Left(calcularVelocidadAdaptativa());
+          }
+          delay(calcularDuracionGiro());
+        }
+      }
+      Stop();
+      continue;
+    }
+    
+    if (obstaculoLateralIzq || obstaculoLateralDer) {
+      int velocidadActual = calcularVelocidadAdaptativa();
+      
+      if (obstaculoLateralIzq && !obstaculoLateralDer) {
+        Serial.println(F("↪️ Ajuste por obstáculo izquierdo"));
+        Rotate_Right(velocidadActual);
+        delay(TURN_DURATION_45_DEG / 2);
+        obstaculoLateralIzq = false;
+      } 
+      else if (obstaculoLateralDer && !obstaculoLateralIzq) {
+        Serial.println(F("↩️ Ajuste por obstáculo derecho"));
+        Rotate_Left(velocidadActual);
+        delay(TURN_DURATION_45_DEG / 2);
+        obstaculoLateralDer = false;
+      }
+      else if (obstaculoLateralIzq && obstaculoLateralDer) {
+        Serial.println(F("⚠️ Obstáculos ambos lados - reduciendo velocidad"));
+        velocidadActual = CAUTIOUS_SPEED;
+        obstaculoLateralIzq = false;
+        obstaculoLateralDer = false;
+      }
+      Stop();
+    }
+    
+    int velocidadNavegacion = calcularVelocidadAdaptativa();
+    Move_Forward(velocidadNavegacion);
+    
+    strip.fill(getEmotionColor());
+    strip.show();
+    
+    anunciarEstadoEmocional();
+    
+    if (millis() - ultimoReporte >= INTERVALO_REPORTE) {
+      Serial.println(F("\n=== REPORTE DE EXPLORACIÓN (ESCLAVO) ==="));
+      Serial.print(F("Estado emocional: "));
+      switch(emotionalState) {
+        case 0: Serial.println(F("NEUTRAL")); break;
+        case 1: Serial.println(F("PRECAUCIÓN")); break;
+        case 2: Serial.println(F("MIEDO")); break;
+        case 3: Serial.println(F("CONFIANZA")); break;
+        case 4: Serial.println(F("PÁNICO")); break;
+      }
+      
+      ultimoReporte = millis();
+    }
+    
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == 'S') {
+        Avoidance_Function_flag = false;
+        Stop();
+        strip.clear(); strip.show();
+        Serial.println(F("Exploración interrumpida por usuario"));
+      }
+    }
+    
+    delay(30);
+  }
+  
+  obstacleCount = 0;
+  recentObstacleCount = 0;
+  speedReduced = false;
+  emotionalState = 0;
+  zonaCongestionada = false;
+}
+
+// =================================================================
+// === FUNCIONES DE GESTIÓN I2C ===
+// =================================================================
+void procesarComandoI2C() {
+  if (!newI2CCommand) return;
+  
+  if (millis() - lastI2CReceive > 1000) {
+    newI2CCommand = false;
+    return;
+  }
+  
+  newI2CCommand = false;
+  
+  switch(i2cCommand) {
+    case CMD_ABISMO_DETECTADO:
+      Serial.println(F("🚨 ¡ABISMO REMOTO DETECTADO VÍA I2C!"));
+      abismoRemotoDetectado = true;
+      logDanger(4);
+      tone(BUZZER_PIN, 300, 300);
+      strip.fill(strip.Color(255, 0, 0));
+      strip.show();
+      break;
+      
+    case CMD_OBSTACULO_IZQ:
+      Serial.println(F("↪️ Obstáculo lateral IZQUIERDO detectado (I2C)"));
+      obstaculoLateralIzq = true;
+      logDanger(3);
+      break;
+      
+    case CMD_OBSTACULO_DER:
+      Serial.println(F("↩️ Obstáculo lateral DERECHO detectado (I2C)"));
+      obstaculoLateralDer = true;
+      logDanger(3);
+      break;
+      
+    case CMD_OBSTACULO_AMBOS:
+      Serial.println(F("⚠️ Múltiples obstáculos laterales (I2C)"));
+      obstaculoLateralIzq = true;
+      obstaculoLateralDer = true;
+      logDanger(3);
+      break;
+      
+    case CMD_LATERAL_LIBRE:
+      Serial.println(F("✅ Zona lateral libre (I2C)"));
+      abismoRemotoDetectado = false;
+      obstaculoLateralIzq = false;
+      obstaculoLateralDer = false;
+      break;
+      
+    case CMD_BLANCO_DETECTADO:
+      Serial.println(F("⚪ COMANDO DE BLANCO RECIBIDO"));
+      if (Avoidance_Function_flag) {
+        Avoidance_Function_flag = false;
+      }
+      modoAlertaBlanco();
+      break;
+      
+    case CMD_CENTINELA_ALERTA:
+      Serial.println(F("🔴 ¡ALERTA DEL CENTINELA RECIBIDA!"));
+      if (Avoidance_Function_flag) {
+        alertaCentinelaPendiente = true;
+        Serial.println(F("⚠️ Alerta centinela: se detendrá el robot en el próximo ciclo"));
+      } else if (modoFollowingActivo) {
+        Serial.println(F("⚠️ Alerta centinela durante following: deteniendo movimiento"));
+        Stop();
+      }
+      break;
+      
+    case CMD_FOLLOWING_DATA:
+      if (modoFollowingActivo) {
+        ultimoDatoFollowing = millis();
+        objetoPerdido = false;
+      }
+      break;
+      
+    case CMD_FOLLOWING_DEMASIADO_CERCA:
+      if (modoFollowingActivo) {
+        ultimoDatoFollowing = millis();
+        objetoPerdido = false;
+        Move_Backward(FOLLOWING_VELOCIDAD_MAX);
+        delay(200);
+        Stop();
+      }
+      break;
+      
+    case CMD_FOLLOWING_DEMASIADO_LEJOS:
+      if (modoFollowingActivo) {
+        ultimoDatoFollowing = millis();
+        Move_Forward(FOLLOWING_VELOCIDAD_MIN);
+        delay(300);
+        Stop();
+      }
+      break;
+      
+    default:
+      break;
+  }
+}
+
+void limpiarBufferI2C() {
+  if (millis() - lastI2CBufferClean > I2C_BUFFER_CLEAN_INTERVAL) {
+    newI2CCommand = false;
+    i2cCommand = 0;
+    
+    if (millis() - lastI2CReceive > 60000) {
+      abismoRemotoDetectado = false;
+      obstaculoLateralIzq = false;
+      obstaculoLateralDer = false;
+    }
+    
+    lastI2CBufferClean = millis();
+  }
+}
+
+void deshabilitarPullUpInterno() {
+  pinMode(A4, INPUT);
+  pinMode(A5, INPUT);
+  digitalWrite(A4, LOW);
+  digitalWrite(A5, LOW);
+  delay(10);
+  
+  Serial.println(F("✅ Pull-up internos de I2C deshabilitados"));
+  Serial.println(F("   SDA (A4) y SCL (A5) en modo INPUT sin pull-up"));
+}
+
+// =================================================================
+// ==================== SETUP Y LOOP PRINCIPAL =====================
+// =================================================================
+void setup() {
+  Serial.begin(9600);
+  
+  Serial.println(F("🤖 ARDUINO ESCLAVO INICIANDO..."));
+  Serial.println(F("Deshabilitando resistencias pull-up internas del I2C"));
+  deshabilitarPullUpInterno();
+  
+  Wire.begin(I2C_ADDRESS);
+  Wire.onReceive(receiveI2C);
+  Wire.onRequest(requestEvent);
+  
+  Serial.print(F("Dirección I2C: 0x"));
+  Serial.println(I2C_ADDRESS, HEX);
+  Serial.println(F("✅ I2C configurado como esclavo con request handler"));
+  
+  myservo1.attach(9);
+  myservo2.attach(10);
+  myservo3.attach(11);
+  myservo1.write(claw_degrees);
+  myservo2.write(arm_degrees);
+  myservo3.write(base_degrees);
+  delay(500);
+  
+  strip.begin();
+  strip.show();
+  
+  pinMode(2, OUTPUT);
+  pinMode(5, OUTPUT);
+  pinMode(4, OUTPUT);
+  pinMode(6, OUTPUT);
+  pinMode(7, INPUT);
+  pinMode(8, INPUT);
+  pinMode(A1, INPUT);
+  pinMode(12, OUTPUT);
+  pinMode(13, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(SOUND_SENSOR_PIN, INPUT);
+    
+  Stop();
+  tone(BUZZER_PIN, 600, 100); delay(120);
+  tone(BUZZER_PIN, 900, 150); delay(170);
+  tone(BUZZER_PIN, 1200, 100); delay(120);
+  noTone(BUZZER_PIN);
+  
+  for(int i=0; i<3; i++) {
+    strip.setPixelColor(i, strip.Color(0, 255, 0));
+    strip.show();
+    delay(100);
+  }
+  strip.clear();
+  strip.show();
+  
+  lastI2CBufferClean = millis();
+  lastI2CReceive = millis();
+  ultimoComandoMaestro = millis();
+  
+  randomSeed(analogRead(A0));
+  
+  wdt_enable(WDTO_4S);
+  Serial.println(F("✅ Watchdog Timer habilitado (4 segundos)"));
+}
+
+void loop() {
+  wdt_reset();
+  
+  limpiarBufferI2C();
+  
+  if (newI2CCommand) {
+    procesarComandoI2C();
+  }
+  
+  if (millis() - ultimoComandoMaestro > 10000) {
+    if (maestroPresente) {
+      Serial.println(F("⚠️ MAESTRO PERDIDO - Activando modo autónomo de emergencia"));
+      maestroPresente = false;
+    }
+  }
+  
+  while (Serial.available() > 0) {
+    BLE_val += (char)Serial.read();
+    delay(2);
+  }
+  
+  if (BLE_val.length() > 0) {
+    Serial.print(F("📱 Comando Bluetooth: "));
+    Serial.println(BLE_val);
+    
+    char cmd = BLE_val.charAt(0);
+    BLE_val = "";
+    
+    switch (cmd) {
+      case 'o': claw_open(); break;
+      case 'c': claw_close(); break;
+      case 'u': arm_up(); break;
+      case 'd': arm_down(); break;
+      case 'l': arm_base_anticlockwise(); break;
+      case 'r': arm_base_clockwise(); break;
+      case 'm': read_degress(); break;
+      case 'a': auto_do(); break;
+      case 'F': Move_forward_Function(); break;
+      case 'B': Move_backward_Function(); break;
+      case 'L': Turn_left_Function(); break;
+      case 'R': Turn_right_Function(); break;
+      case 'S': 
+        Stop(); 
+        if (modoFollowingActivo) {
+          modoFollowingActivo = false;
+        }
+        break;
+      case 'X': speed_car = LOW_SPEED; Serial.println(F("Velocidad: BAJA")); break;
+      case 'Y': speed_car = MEDIUM_SPEED; Serial.println(F("Velocidad: MEDIA")); break;
+      case 'Z': speed_car = HIGH_SPEED; Serial.println(F("Velocidad: ALTA")); break;
+      case 'T': Entertainment_Mode_Function(); break;
+      case 'A': exploracionNeuro(); break;
+      case 'D': Dynamic_Presentation_Function(); break;
+      case 'W': Following_Function(); break;
+      default: 
+        Serial.print(F("Comando desconocido: "));
+        Serial.println(cmd);
+        break;
+    }
+  }
+  
+  delay(10);
+}                                                                                                         
