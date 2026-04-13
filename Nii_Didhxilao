@@ -1,0 +1,3776 @@
+// ==================================================================================================
+// 🛡️ Nii_Didxilao_ESP32_Wroom_MPU6050_INA219_01 - CENTINELA AVANZADO CON ENCODERS + MPU6050 + VL53L0X
+// 📌 Versión CON INA219 + ENCODERS LM393 + MPU6050 + VL53L0X - Sistema Optimizado
+// 📅 18 de Marzo de 2026 | Autor: Abel 
+// --------------------------------------------------------------------------------------------------
+// 🔍 SISTEMA COMPLETAMENTE REDISEÑADO:
+// 
+//  1. INA219: PROTECCIÓN DE BATERÍA + MONITOREO EN TIEMPO REAL
+//     • Monitor serial de voltaje y corriente
+//     • Nivel Bajo: 7.2V - 6.8V (advertencia)
+//     • Nivel Crítico: <6.8V (parada total)
+//     • Solo se reactiva con batería nueva (>7.5V)
+// 
+//  2. ENCODERS LM393 (2 unidades):
+//     • Encoder 1: Motor delantero izquierdo
+//     • Encoder 2: Motor trasero derecho
+//     • Detección de atasco simplificada y robusta
+//     • Sistema mejorado para evitar falsos positivos
+// 
+//  3. MPU6050 (Reemplaza BNO055):
+//     • Inicialización mejorada con verificación de dirección
+//     • Filtro de Kalman con parámetros optimizados
+//     • Detección de vibración con promedio móvil
+//     • Confirmación temporal para evitar falsos positivos
+//
+//  4. VL53L0X (NUEVO - SISTEMA VIGÍA SIEMPRE ACTIVO):
+//     • Sensor láser en canal 7 del multiplexor
+//     • SIEMPRE HABILITADO desde el inicio
+//     • Mide distancia continua (cada 100ms)
+//     • Detecta objetos a <14cm y envía alerta al Arduino
+//     • Funciona en todos los modos, pero SOLO ACTÚA en modo exploración
+// 
+//  ⚠️ NOTA IMPORTANTE:
+//   Los pines de los encoders deben usar resistencias pull-up internas
+//   MPU6050 usa dirección 0x68 (AD0=GND) o 0x69 (AD0=VCC)
+//   VL53L0X usa dirección por defecto 0x29 - SIEMPRE ACTIVO
+// ==================================================================================================
+
+#include <Wire.h>          // Librería para comunicación I2C
+#include <Adafruit_INA219.h> // Librería para sensor de corriente INA219
+#include "esp_task_wdt.h"  // Librería para Watchdog Timer
+#include <MPU6050_tockn.h> // Librería para MPU6050 con Kalman filter
+#include <VL53L0X.h>       // Librería para sensor láser VL53L0X
+
+// ==================================================================================================
+// 📡 CONFIGURACIÓN EXPLÍCITA DE DIRECCIONES I2C
+// ==================================================================================================
+
+// --- Direcciones de fábrica de los sensores ---
+#define INA219_DEFAULT_ADDR 0x40  // Dirección por defecto del INA219 (A0=GND, A1=GND)
+#define MPU6050_DEFAULT_ADDR 0x68 // Dirección por defecto del MPU6050 (AD0=GND)
+#define MPU6050_ALT_ADDR     0x69 // Dirección alternativa (AD0=VCC)
+#define VL53L0X_DEFAULT_ADDR 0x29 // Dirección por defecto del VL53L0X
+
+// --- Dirección del multiplexor PCA9548A ---
+#define PCA9548A_ADDR 0x70
+
+// --- Canales del multiplexor ---
+#define INA219_CHANNEL 0  // Canal 0 para INA219
+#define MPU6050_CHANNEL 1 // Canal 1 para MPU6050
+#define VL53L0X_CHANNEL 7 // Canal 7 para VL53L0X (sensor vigía)
+
+// --- Instancias de sensores I2C CON DIRECCIONES EXPLÍCITAS ---
+Adafruit_INA219 ina219(INA219_DEFAULT_ADDR);  // INA219 en 0x40
+MPU6050 mpu6050(Wire);                        // MPU6050 (dirección se detecta automáticamente)
+VL53L0X vl53l0x;                              // VL53L0X para sistema vigía
+
+// --- Sensores de línea (abismos) - 4 sensores ---
+#define LINE0 19
+#define LINE1 18
+#define LINE2 17
+#define LINE3 16
+
+// --- Sensores infrarrojos de barrera (obstáculos laterales) ---
+#define LEFT_IR_BARRIER  26
+#define RIGHT_IR_BARRIER 27
+
+// --- ENCODERS LM393 (2 unidades) ---
+#define ENCODER_LEFT_FRONT  32   // Encoder motor delantero izquierdo
+#define ENCODER_RIGHT_REAR  33   // Encoder motor trasero derecho
+
+// --- Pines I2C del ESP32 ---
+#define I2C_SDA 21
+#define I2C_SCL 22
+
+// --- Dirección I2C del Arduino Uno (esclavo) ---
+#define SLAVE_ADDRESS 8
+
+// --- Control de tiempo ---
+unsigned long lastScan = 0;
+const unsigned long scanInterval = 100;
+
+// --- Bandera anti-repetición de alertas ---
+static bool abyssAlertSent = false;
+static bool leftObstacleAlertSent = false;
+static bool rightObstacleAlertSent = false;
+
+// --- COOLDOWN SINCRONIZADO CON ARDUINO (2000 ms) ---
+const unsigned long ALERT_COOLDOWN = 2000;
+static unsigned long lastAbyssAlertTime = 0;
+static unsigned long lastLeftAlertTime = 0;
+static unsigned long lastRightAlertTime = 0;
+
+// ==================================================================================================
+// 🔋 SISTEMA DE PROTECCIÓN DE BATERÍA (INA219) - MEJORADO
+// ==================================================================================================
+
+// --- PARÁMETROS BATERÍA LIPO 2S (2 x 3.7V = 7.4V nominal) ---
+#define BATTERY_FULL_VOLTAGE 8.4      // Voltaje cargada al 100% (4.2V x 2)
+#define BATTERY_WARNING_VOLTAGE 7.2   // Advertencia: 3.6V x 2)
+#define BATTERY_CRITICAL_VOLTAGE 6.8  // Crítico: 3.4V x 2 (NO DESCENDER MÁS)
+#define BATTERY_RECOVERY_VOLTAGE 7.5  // Voltaje mínimo para reactivar después de crítica
+
+// --- PARÁMETROS INA219 (Calibrado para protección) ---
+#define CURRENT_SAMPLE_WINDOW 20     // Muestras para promedio
+#define VOLTAGE_CHECK_INTERVAL 5000  // Chequeo cada 5 segundos
+
+// --- VARIABLES PROTECCIÓN BATERÍA ---
+static float batteryVoltage = 0.0;
+static float batteryCurrent = 0.0;
+static float batteryPower = 0.0;
+static bool batteryLowWarning = false;
+static bool batteryCriticalStop = false;
+static unsigned long lastVoltageCheck = 0;
+static int batteryWarningCount = 0;
+
+// --- MONITOR SERIAL DE ENERGÍA ---
+static unsigned long lastEnergyDisplay = 0;
+const unsigned long ENERGY_DISPLAY_INTERVAL = 2000; // Mostrar cada 2 segundos
+
+// ==================================================================================================
+// ⚙️ SISTEMA DE ENCODERS LM393 (DETECCIÓN DE ATASCAMIENTO) - MEJORADO
+// ==================================================================================================
+
+// --- PARÁMETROS ENCODERS ---
+#define ENCODER_SAMPLE_WINDOW 10      // Muestras para promedio móvil
+#define ENCODER_STALL_THRESHOLD 70    // Diferencia >70% indica atasco
+#define ENCODER_MIN_SPEED 5           // Velocidad mínima para considerar movimiento (RPM)
+#define ENCODER_CONFIRMATION_TIME 1000 // Tiempo para confirmar atasco (ms)
+#define ENCODER_DEBOUNCE_TIME 50      // Tiempo debounce (ms)
+
+// --- VARIABLES ENCODERS ---
+// CORRECCIÓN: Variables para manejo seguro de variables volatile en ISRs
+static volatile unsigned long leftEncoderCount = 0;
+static volatile unsigned long rightEncoderCount = 0;
+static unsigned long lastLeftPulseTime = 0;
+static unsigned long lastRightPulseTime = 0;
+static unsigned long lastEncoderCheck = 0;
+static float leftEncoderRPM = 0.0;
+static float rightEncoderRPM = 0.0;
+static float leftSpeedHistory[ENCODER_SAMPLE_WINDOW];
+static float rightSpeedHistory[ENCODER_SAMPLE_WINDOW];
+static int speedHistoryIndex = 0;
+static bool stallDetectedByEncoders = false;
+static unsigned long stallDetectionTime = 0;
+static int stallManeuverCount = 0;
+
+// --- VARIABLES PARA DETECCIÓN SIMPLIFICADA ---
+static unsigned long lastLeftCount = 0;
+static unsigned long lastRightCount = 0;
+static unsigned long lastSimpleStallCheck = 0;
+
+// --- CONSTANTES ENCODERS (ajustar según ruedas y motores) ---
+const int PULSES_PER_REVOLUTION = 20; // 20 ranuras en disco encoder
+const unsigned long RPM_CALC_INTERVAL = 1000; // Calcular RPM cada segundo
+
+// ==================================================================================================
+// 🧭 SISTEMA MPU6050 (INCLINACIÓN Y VIBRACIÓN) - MEJORADO
+// ==================================================================================================
+
+// --- PARÁMETROS MPU6050 MEJORADOS ---
+#define TILT_THRESHOLD 15.0          // Umbral inclinación para reducir velocidad (grados)
+#define VIBRATION_THRESHOLD 0.5      // Umbral vibración terreno aumentado (g) - ¡MEJORADO!
+#define TILT_SAMPLE_WINDOW 5         // Muestras para promedio móvil
+#define KALMAN_Q 0.003               // Proceso noise covariance - ¡AUMENTADO!
+#define KALMAN_R 0.5                 // Medida noise covariance - ¡AUMENTADO!
+
+// --- VARIABLES MPU6050 Y KALMAN ---
+static float tiltAngle = 0.0;        // Ángulo de inclinación (grados)
+// CORRECCIÓN: Eliminada variable no usada
+// static float tiltAngleFiltered = 0.0; // Ángulo filtrado con Kalman
+static float vibrationLevel = 0.0;   // Nivel de vibración
+static float lastAccelX = 0, lastAccelY = 0, lastAccelZ = 0;
+static bool tiltDetected = false;
+static bool roughTerrainDetected = false;
+static uint8_t terrainLevel = 0;
+
+// --- VARIABLES PARA CONFIRMACIÓN TEMPORAL ---
+static unsigned long tiltStartTime = 0;
+static unsigned long vibrationStartTime = 0;
+
+// --- PROMEDIO MÓVIL PARA VIBRACIÓN ---
+static float vibrationHistory[5] = {0};
+static int vibIndex = 0;
+
+// --- VARIABLES FILTRO KALMAN ---
+static float kalmanAngle = 0.0;
+static float kalmanBias = 0.0;
+static float kalmanP[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+
+// ==================================================================================================
+// 🔦 SISTEMA VIGÍA VL53L0X - SIEMPRE ACTIVO (MODIFICADO)
+// ==================================================================================================
+
+// --- PARÁMETROS VL53L0X ---
+#define VL53L0X_DETECTION_THRESHOLD 14.0  // Umbral de detección (<14cm) - INCREMENTADO
+#define VL53L0X_MEASUREMENT_INTERVAL 100  // Medir cada 100ms
+#define VL53L0X_ALERT_COOLDOWN 2000       // Cooldown entre alertas (2 segundos)
+
+// --- VARIABLES VL53L0X ---
+static bool vl53l0xInitialized = false;    // Sensor inicializado correctamente
+static float vl53l0xDistance = 0.0;        // Última distancia medida (cm)
+static unsigned long lastVL53L0XMeasure = 0;
+static unsigned long lastVL53L0XAlert = 0;
+static bool vl53l0xAlertActive = false;    // Alerta activa de objeto cercano
+static bool vl53l0xAlertSent = false;      // Alerta enviada al Arduino
+
+// --- COMANDOS PARA VL53L0X (NUEVOS) ---
+#define CMD_VL53L0X_ALERT    0xA2  // Alerta de objeto detectado (distancia <14cm)
+
+// ==================================================================================================
+// 📡 DECLARACIÓN ANTICIPADA DE FUNCIONES
+// ==================================================================================================
+
+void sendI2CAlert(uint8_t command, uint8_t data);
+void sendI2CAlertSingle(uint8_t command);
+bool checkAbyss();
+bool readStableIR(uint8_t pin);
+void selectI2CChannel(uint8_t channel);
+void scanI2CDevices(uint8_t channel);
+bool initINA219();
+bool initMPU6050();
+bool initVL53L0X();
+void readVL53L0X();
+void checkVL53L0XAlert();
+void readPowerData();
+void checkBatteryStatus();
+void displayEnergyMonitor();
+void encoderLeftISR();
+void encoderRightISR();
+void calculateEncoderSpeeds();
+void checkEncoderStall();
+void checkEncoderStallSimple();
+void readMPU6050Data();
+float kalmanFilter(float newAngle, float newRate, float dt);
+void executeStallRecoveryManeuver(uint8_t maneuverType);
+
+// ==================================================================================================
+// 🔧 FUNCIONES AUXILIARES
+// ==================================================================================================
+
+// Función auxiliar para calcular máximo de dos valores unsigned long
+inline unsigned long getMaxUL(unsigned long a, unsigned long b) {
+  return (a > b) ? a : b;
+}
+
+// Función auxiliar para calcular máximo de dos valores float
+inline float getMaxFloat(float a, float b) {
+  return (a > b) ? a : b;
+}
+
+// ==================================================================================================
+// 📡 sendI2CAlert(): Envía alerta al Arduino - EXTENDIDO PARA NUEVOS COMANDOS
+// ==================================================================================================
+void sendI2CAlert(uint8_t command, uint8_t data) {
+  Wire.beginTransmission(SLAVE_ADDRESS);
+  Wire.write(command);
+  Wire.write(data);
+  uint8_t result = Wire.endTransmission();
+  
+  if (result != 0) {
+    Serial.print("⚠️ Error I2C (código: ");
+    Serial.print(result);
+    Serial.print(") - Comando: 0x");
+    Serial.println(command, HEX);
+    return;
+  }
+
+  // Registro en monitor serial
+  switch (command) {
+    case 0x01:
+      Serial.println("🚨 I2C: ABISMO detectado (0x01)");
+      break;
+    case 0x02:
+      Serial.println("🚨 I2C: OBSTÁCULO IZQUIERDO (0x02)");
+      break;
+    case 0x03:
+      Serial.println("🚨 I2C: OBSTÁCULO DERECHO (0x03)");
+      break;
+    case 0x90:
+      Serial.print("🚨 I2C: ATASCO DETECTADO POR ENCODERS - Tipo: 0x");
+      Serial.println(data, HEX);
+      break;
+    case 0x91:
+      Serial.print("⚠️ I2C: Terreno irregular - Nivel: ");
+      Serial.println(data);
+      break;
+    case 0x92:
+      Serial.print("⚠️ I2C: Inclinación detectada - Ángulo: ");
+      Serial.print(data);
+      Serial.println("°");
+      break;
+    case 0x93:
+      Serial.println("🔄 I2C: Maniobra anti-atascamiento activada");
+      break;
+    case 0x94:
+      Serial.print("📊 I2C: Ajuste velocidad - ");
+      Serial.print(data);
+      Serial.println("%");
+      break;
+    case 0x95:
+      Serial.print("🔋 I2C: Batería BAJA - Nivel: ");
+      Serial.println(data);
+      break;
+    case 0x96:
+      Serial.println("🚨🚨 I2C: BATERÍA CRÍTICA - PARADA TOTAL");
+      break;
+    case 0x97:
+      Serial.println("✅ I2C: Batería RESTAURADA - Sistema OK");
+      break;
+    case 0xA2:
+      Serial.print("🚨🔦 I2C: ALERTA VL53L0X - Objeto a ");
+      Serial.print(data / 10.0, 1);
+      Serial.println("cm (SIEMPRE ACTIVO)");
+      break;
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📡 sendI2CAlertSingle(): Versión con un solo parámetro
+// --------------------------------------------------------------------------------------------------
+void sendI2CAlertSingle(uint8_t command) {
+  sendI2CAlert(command, 0);
+}
+
+// ==================================================================================================
+// 🔧 FUNCIONES AUXILIARES MULTIPLEXOR I2C
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔀 selectI2CChannel(): Selecciona canal del multiplexor PCA9548A
+// --------------------------------------------------------------------------------------------------
+void selectI2CChannel(uint8_t channel) {
+  if (channel > 7) return;
+  
+  Wire.beginTransmission(PCA9548A_ADDR);
+  Wire.write(1 << channel); // Cada bit representa un canal
+  uint8_t result = Wire.endTransmission();
+  
+  if (result != 0) {
+    Serial.print("❌ Error seleccionando canal ");
+    Serial.println(channel);
+  }
+  
+  delayMicroseconds(200); // Pequeña pausa para estabilización
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎯 scanI2CDevices(): Escanea dispositivos I2C en canal activo
+// --------------------------------------------------------------------------------------------------
+void scanI2CDevices(uint8_t channel) {
+  Serial.print("🔍 Escaneando I2C en canal ");
+  Serial.println(channel);
+  
+  selectI2CChannel(channel);
+  
+  byte error, address;
+  int nDevices = 0;
+  
+  for (address = 1; address < 127; address++) {
+    Wire.beginTransmission(address);
+    error = Wire.endTransmission();
+    
+    if (error == 0) {
+      Serial.print("   ✅ Dispositivo encontrado en 0x");
+      if (address < 16) Serial.print("0");
+      Serial.println(address, HEX);
+      nDevices++;
+    }
+  }
+  
+  if (nDevices == 0) {
+    Serial.println("   ⚠️ No se encontraron dispositivos");
+  }
+}
+
+// ==================================================================================================
+// 🔦 FUNCIONES VL53L0X - SISTEMA VIGÍA SIEMPRE ACTIVO (MODIFICADAS)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔧 initVL53L0X(): Inicializa sensor láser VL53L0X en canal 7 (SIEMPRE ACTIVO)
+// --------------------------------------------------------------------------------------------------
+bool initVL53L0X() {
+  selectI2CChannel(VL53L0X_CHANNEL);
+  
+  // Verificar comunicación básica
+  Wire.beginTransmission(VL53L0X_DEFAULT_ADDR);
+  byte error = Wire.endTransmission();
+  
+  if (error != 0) {
+    Serial.println("❌ VL53L0X no responde en 0x29");
+    Serial.println("⚠️ Verificar conexiones en canal 7 del multiplexor");
+    return false;
+  }
+  
+  Serial.println("✅ VL53L0X comunicando en 0x29");
+  
+  // Inicializar sensor
+  if (!vl53l0x.init()) {
+    Serial.println("❌ Error inicializando VL53L0X");
+    return false;
+  }
+  
+  // Configurar para mediciones de largo alcance
+  vl53l0x.setTimeout(500);
+  vl53l0x.setMeasurementTimingBudget(200000); // 200ms para mejor precisión
+  
+  // Configurar para modo continuo de alta precisión
+  vl53l0x.startContinuous();
+  
+  Serial.println("✅ VL53L0X configurado como SISTEMA VIGÍA - SIEMPRE ACTIVO");
+  Serial.println("   Canal: 7, Dirección: 0x29");
+  Serial.println("   Modo: Continuo (mediciones cada 100ms)");
+  Serial.println("   Umbral detección: <14cm");
+  Serial.println("   Función: Alerta constante de objetos cercanos");
+  
+  return true;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📏 readVL53L0X(): Lee distancia del sensor láser (modo continuo)
+// --------------------------------------------------------------------------------------------------
+void readVL53L0X() {
+  if (!vl53l0xInitialized) {
+    return;
+  }
+  
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastVL53L0XMeasure < VL53L0X_MEASUREMENT_INTERVAL) {
+    return;
+  }
+  lastVL53L0XMeasure = currentTime;
+  
+  selectI2CChannel(VL53L0X_CHANNEL);
+  
+  // Leer distancia en mm del modo continuo y convertir a cm
+  uint16_t distance_mm = vl53l0x.readRangeContinuousMillimeters();
+  
+  if (!vl53l0x.timeoutOccurred()) {
+    vl53l0xDistance = distance_mm / 10.0; // Convertir a cm
+    
+    // Debug periódico (cada 5 segundos) - reducido para no saturar
+    static unsigned long lastVL53Debug = 0;
+    if (currentTime - lastVL53Debug > 5000) {
+      lastVL53Debug = currentTime;
+      Serial.print("🔦 VL53L0X (SIEMPRE ACTIVO) - Distancia: ");
+      Serial.print(vl53l0xDistance, 1);
+      Serial.println(" cm");
+    }
+  } else {
+    Serial.println("⚠️ VL53L0X timeout - Verificar conexiones");
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 checkVL53L0XAlert(): Verifica condición de alerta del sensor vigía (SIEMPRE ACTIVO)
+// --------------------------------------------------------------------------------------------------
+void checkVL53L0XAlert() {
+  if (!vl53l0xInitialized) {
+    return;
+  }
+  
+  unsigned long currentTime = millis();
+  
+  // Leer última distancia
+  readVL53L0X();
+  
+  // Verificar si hay objeto a menos de 14cm
+  if (vl53l0xDistance > 0 && vl53l0xDistance < VL53L0X_DETECTION_THRESHOLD) {
+    if (!vl53l0xAlertActive) {
+      vl53l0xAlertActive = true;
+      Serial.print("🚨🔦 ALERTA VIGÍA (SIEMPRE ACTIVO): Objeto detectado a ");
+      Serial.print(vl53l0xDistance, 1);
+      Serial.println("cm (<14cm)");
+    }
+    
+    // Enviar alerta si ha pasado el cooldown
+    if (!vl53l0xAlertSent && (currentTime - lastVL53L0XAlert > VL53L0X_ALERT_COOLDOWN)) {
+      uint8_t distanceData = (uint8_t)(vl53l0xDistance * 10); // Enviar distancia x10
+      sendI2CAlert(CMD_VL53L0X_ALERT, distanceData);
+      vl53l0xAlertSent = true;
+      lastVL53L0XAlert = currentTime;
+    }
+  } else {
+    // Resetear alerta cuando el objeto se aleja
+    if (vl53l0xAlertActive) {
+      vl53l0xAlertActive = false;
+      vl53l0xAlertSent = false;
+      Serial.println("✅🔦 Alerta vigía desactivada - objeto fuera de rango");
+    }
+  }
+}
+
+// ==================================================================================================
+// 🔋 FUNCIONES INA219 - PROTECCIÓN DE BATERÍA - MEJORADAS
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔧 initINA219(): Inicializa sensor INA219 en canal 0
+// --------------------------------------------------------------------------------------------------
+bool initINA219() {
+  selectI2CChannel(INA219_CHANNEL);
+  
+  // Verificar comunicación básica
+  Wire.beginTransmission(INA219_DEFAULT_ADDR);
+  byte error = Wire.endTransmission();
+  
+  if (error != 0) {
+    Serial.println("❌ INA219 no responde en 0x40");
+    Serial.println("⚠️ Verificar: A0 y A1 conectados a GND para dirección 0x40");
+    return false;
+  }
+  
+  Serial.println("✅ INA219 comunicando en 0x40 (A0=GND, A1=GND)");
+  
+  // Inicializar con librería Adafruit (configuración por defecto)
+  if (!ina219.begin()) {
+    Serial.println("❌ Error inicializando INA219 con librería");
+    return false;
+  }
+  
+  // Configurar para rango de 32V, 2A (suficiente para protección)
+  ina219.setCalibration_32V_2A();
+  
+  Serial.println("✅ INA219 configurado para protección de batería");
+  Serial.println("   Rango: 32V, 2A");
+  Serial.println("   Función: Monitoreo de voltaje/corriente en tiempo real");
+  
+  return true;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📊 readPowerData(): Lee datos de voltaje y corriente
+// --------------------------------------------------------------------------------------------------
+void readPowerData() {
+  selectI2CChannel(INA219_CHANNEL);
+  
+  // Leer valores
+  float shuntVoltage = ina219.getShuntVoltage_mV();
+  float busVoltage = ina219.getBusVoltage_V();
+  float current_mA = ina219.getCurrent_mA();
+  float power_mW = ina219.getPower_mW();
+  
+  // Calcular voltaje de carga
+  batteryVoltage = busVoltage + (shuntVoltage / 1000);
+  batteryCurrent = current_mA / 1000.0; // Convertir a Amperios
+  batteryPower = power_mW / 1000.0; // Convertir a Watts
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📈 displayEnergyMonitor(): Muestra monitor de energía en tiempo real
+// --------------------------------------------------------------------------------------------------
+void displayEnergyMonitor() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastEnergyDisplay < ENERGY_DISPLAY_INTERVAL) {
+    return;
+  }
+  
+  lastEnergyDisplay = currentTime;
+  
+  // Obtener lectura actual
+  readPowerData();
+  
+  // Calcular porcentaje aproximado de batería
+  float batteryPercent = 0;
+  if (batteryVoltage >= BATTERY_FULL_VOLTAGE) {
+    batteryPercent = 100;
+  } else if (batteryVoltage <= BATTERY_CRITICAL_VOLTAGE) {
+    batteryPercent = 0;
+  } else {
+    batteryPercent = map(batteryVoltage * 100, BATTERY_CRITICAL_VOLTAGE * 100, 
+                        BATTERY_FULL_VOLTAGE * 100, 0, 100);
+  }
+  
+  // Mostrar gráfico ASCII de nivel de batería
+  Serial.println("╔════════════════════════════════════════╗");
+  Serial.println("║        🔋 MONITOR DE ENERGÍA 🔋        ║");
+  Serial.println("╠════════════════════════════════════════╣");
+  
+  Serial.print("║ Voltaje: ");
+  Serial.print(batteryVoltage, 2);
+  Serial.print("V");
+  
+  // Barra de voltaje
+  int voltageBars = map(constrain(batteryVoltage * 10, BATTERY_CRITICAL_VOLTAGE * 10, 
+                                 BATTERY_FULL_VOLTAGE * 10), 
+                       BATTERY_CRITICAL_VOLTAGE * 10, BATTERY_FULL_VOLTAGE * 10, 0, 20);
+  Serial.print(" [");
+  for (int i = 0; i < 20; i++) {
+    if (i < voltageBars) {
+      if (batteryVoltage >= BATTERY_WARNING_VOLTAGE) {
+        Serial.print("█");
+      } else if (batteryVoltage >= BATTERY_CRITICAL_VOLTAGE) {
+        Serial.print("▒");
+      } else {
+        Serial.print("░");
+      }
+    } else {
+      Serial.print(" ");
+    }
+  }
+  Serial.println("] ║");
+  
+  Serial.print("║ Corriente: ");
+  if (batteryCurrent >= 0) {
+    Serial.print("+");
+  }
+  Serial.print(batteryCurrent, 3);
+  Serial.print("A");
+  
+  // Indicador de corriente
+  if (abs(batteryCurrent) < 0.01) {
+    Serial.print(" [INACTIVO]        ");
+  } else if (abs(batteryCurrent) < 0.5) {
+    Serial.print(" [BAJO]           ");
+  } else if (abs(batteryCurrent) < 1.0) {
+    Serial.print(" [NORMAL]         ");
+  } else {
+    Serial.print(" [ALTO]           ");
+  }
+  Serial.println("║");
+  
+  Serial.print("║ Potencia: ");
+  Serial.print(batteryPower, 2);
+  Serial.print("W");
+  
+  // Estado de carga/descarga
+  if (batteryCurrent > 0.01) {
+    Serial.print(" [DESCARGANDO]    ");
+  } else if (batteryCurrent < -0.01) {
+    Serial.print(" [CARGANDO]       ");
+  } else {
+    Serial.print(" [ESTABLE]        ");
+  }
+  Serial.println("║");
+  
+  Serial.print("║ Nivel: ");
+  Serial.print(batteryPercent, 0);
+  Serial.print("%");
+  
+  // Barra de porcentaje
+  int percentBars = batteryPercent / 5;
+  Serial.print(" [");
+  for (int i = 0; i < 20; i++) {
+    if (i < percentBars) {
+      if (batteryPercent > 50) {
+        Serial.print("█");
+      } else if (batteryPercent > 20) {
+        Serial.print("▒");
+      } else {
+        Serial.print("░");
+      }
+    } else {
+      Serial.print(" ");
+    }
+  }
+  Serial.print("] ");
+  
+  // Indicador de estado
+  if (batteryCriticalStop) {
+    Serial.print("🔴");
+  } else if (batteryLowWarning) {
+    Serial.print("🟡");
+  } else {
+    Serial.print("🟢");
+  }
+  Serial.println(" ║");
+  
+  Serial.println("╚════════════════════════════════════════╝");
+}
+
+// --------------------------------------------------------------------------------------------------
+// ⚠️ checkBatteryStatus(): Verifica y gestiona estado de batería
+// --------------------------------------------------------------------------------------------------
+void checkBatteryStatus() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastVoltageCheck < VOLTAGE_CHECK_INTERVAL) {
+    return;
+  }
+  lastVoltageCheck = currentTime;
+  
+  // Leer datos actualizados
+  readPowerData();
+  
+  // Verificar niveles
+  if (batteryVoltage < BATTERY_CRITICAL_VOLTAGE) {
+    // NIVEL CRÍTICO: Parada total
+    if (!batteryCriticalStop) {
+      batteryCriticalStop = true;
+      batteryLowWarning = true;
+      batteryWarningCount++;
+      
+      Serial.println("🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨");
+      Serial.println("🚨 BATERÍA CRÍTICA DETECTADA!");
+      Serial.print("🚨 Voltaje: ");
+      Serial.print(batteryVoltage, 2);
+      Serial.println("V");
+      Serial.println("🚨 El robot se detendrá completamente");
+      Serial.println("🚨 Cambie las baterías INMEDIATAMENTE");
+      Serial.println("🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨");
+      
+      // Enviar alerta de parada total
+      sendI2CAlert(0x96, (uint8_t)(batteryVoltage * 10)); // Enviar voltaje x10
+    }
+  } 
+  else if (batteryVoltage < BATTERY_WARNING_VOLTAGE) {
+    // NIVEL BAJO: Advertencia
+    if (!batteryLowWarning) {
+      batteryLowWarning = true;
+      batteryWarningCount++;
+      
+      Serial.print("⚠️ ADVERTENCIA: Batería BAJA - ");
+      Serial.print(batteryVoltage, 2);
+      Serial.println("V");
+      Serial.println("💡 Considere cambiar baterías pronto");
+      
+      // Enviar alerta de batería baja
+      uint8_t batteryLevel = map(batteryVoltage * 100, BATTERY_CRITICAL_VOLTAGE * 100, 
+                                BATTERY_WARNING_VOLTAGE * 100, 0, 100);
+      sendI2CAlert(0x95, (uint8_t)constrain(batteryLevel, 0, 100));
+    }
+  } 
+  else if (batteryVoltage >= BATTERY_RECOVERY_VOLTAGE) {
+    // BATERÍA RESTAURADA: Sistema OK
+    if (batteryCriticalStop || batteryLowWarning) {
+      batteryCriticalStop = false;
+      batteryLowWarning = false;
+      
+      Serial.println("✅ BATERÍA RESTAURADA - Sistema operativo");
+      Serial.print("✅ Voltaje actual: ");
+      Serial.print(batteryVoltage, 2);
+      Serial.println("V");
+      
+      // Enviar señal de recuperación
+      sendI2CAlertSingle(0x97);
+    }
+  }
+  
+  // Registro estadístico
+  if (batteryWarningCount > 0 && (batteryWarningCount % 5 == 0)) {
+    Serial.print("📊 Estadísticas batería - Alertas: ");
+    Serial.println(batteryWarningCount);
+  }
+}
+
+// ==================================================================================================
+// ⚙️ SISTEMA DE ENCODERS LM393 - DETECCIÓN DE ATASCAMIENTO MEJORADA
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🎛️ encoderLeftISR(): Interrupción para encoder izquierdo
+// --------------------------------------------------------------------------------------------------
+void IRAM_ATTR encoderLeftISR() {
+  unsigned long currentTime = micros();
+  
+  // Debounce software
+  if (currentTime - lastLeftPulseTime > ENCODER_DEBOUNCE_TIME * 1000) {
+    // CORRECCIÓN: Forma segura de incrementar variable volatile
+    unsigned long temp = leftEncoderCount + 1;
+    leftEncoderCount = temp;
+    lastLeftPulseTime = currentTime;
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎛️ encoderRightISR(): Interrupción para encoder derecho
+// --------------------------------------------------------------------------------------------------
+void IRAM_ATTR encoderRightISR() {
+  unsigned long currentTime = micros();
+  
+  // Debounce software
+  if (currentTime - lastRightPulseTime > ENCODER_DEBOUNCE_TIME * 1000) {
+    // CORRECCIÓN: Forma segura de incrementar variable volatile
+    unsigned long temp = rightEncoderCount + 1;
+    rightEncoderCount = temp;
+    lastRightPulseTime = currentTime;
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📈 calculateEncoderSpeeds(): Calcula RPM de ambos encoders
+// --------------------------------------------------------------------------------------------------
+void calculateEncoderSpeeds() {
+  static unsigned long lastCalcTime = 0;
+  static unsigned long localLastLeftCount = 0;
+  static unsigned long localLastRightCount = 0;
+  
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastCalcTime >= RPM_CALC_INTERVAL) {
+    // Leer contadores de manera segura
+    unsigned long currentLeftCount, currentRightCount;
+    
+    // Desactivar interrupciones brevemente para lectura atómica
+    noInterrupts();
+    currentLeftCount = leftEncoderCount;
+    currentRightCount = rightEncoderCount;
+    interrupts();
+    
+    // Calcular RPM izquierdo
+    unsigned long leftPulses = currentLeftCount - localLastLeftCount;
+    leftEncoderRPM = (leftPulses * 60.0) / (PULSES_PER_REVOLUTION * (RPM_CALC_INTERVAL / 1000.0));
+    
+    // Calcular RPM derecho
+    unsigned long rightPulses = currentRightCount - localLastRightCount;
+    rightEncoderRPM = (rightPulses * 60.0) / (PULSES_PER_REVOLUTION * (RPM_CALC_INTERVAL / 1000.0));
+    
+    // Almacenar en historial
+    leftSpeedHistory[speedHistoryIndex] = leftEncoderRPM;
+    rightSpeedHistory[speedHistoryIndex] = rightEncoderRPM;
+    speedHistoryIndex = (speedHistoryIndex + 1) % ENCODER_SAMPLE_WINDOW;
+    
+    // Actualizar para siguiente cálculo
+    localLastLeftCount = currentLeftCount;
+    localLastRightCount = currentRightCount;
+    lastCalcTime = currentTime;
+    
+    // Debug periódico (cada 5 segundos)
+    static unsigned long lastEncoderDebug = 0;
+    if (currentTime - lastEncoderDebug > 5000) {
+      lastEncoderDebug = currentTime;
+      
+      Serial.print("🎛️ ENCODERS - Izq: ");
+      Serial.print(leftEncoderRPM, 1);
+      Serial.print(" RPM, Der: ");
+      Serial.print(rightEncoderRPM, 1);
+      Serial.print(" RPM, Diff: ");
+      Serial.print(abs(leftEncoderRPM - rightEncoderRPM), 1);
+      Serial.println(" RPM");
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 checkEncoderStall(): Detecta atasco por diferencia de velocidades (MÉTODO ORIGINAL)
+// --------------------------------------------------------------------------------------------------
+void checkEncoderStall() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastEncoderCheck < 500) { // Chequear cada 500ms
+    return;
+  }
+  lastEncoderCheck = currentTime;
+  
+  // Calcular promedios móviles
+  float leftAvg = 0.0, rightAvg = 0.0;
+  int validSamples = 0;
+  
+  for (int i = 0; i < ENCODER_SAMPLE_WINDOW; i++) {
+    if (leftSpeedHistory[i] > 0 && rightSpeedHistory[i] > 0) {
+      leftAvg += leftSpeedHistory[i];
+      rightAvg += rightSpeedHistory[i];
+      validSamples++;
+    }
+  }
+  
+  if (validSamples < ENCODER_SAMPLE_WINDOW / 2) {
+    return; // No hay suficientes datos
+  }
+  
+  leftAvg /= validSamples;
+  rightAvg /= validSamples;
+  
+  // Calcular diferencia porcentual
+  float speedDiff = 0.0;
+  float higherSpeed = getMaxFloat(leftAvg, rightAvg);
+  float lowerSpeed = (leftAvg < rightAvg) ? leftAvg : rightAvg;
+  
+  if (higherSpeed > ENCODER_MIN_SPEED) {
+    speedDiff = ((higherSpeed - lowerSpeed) / higherSpeed) * 100.0;
+  }
+  
+  // Verificar condiciones de atasco (CONDICIÓN MEJORADA)
+  bool potentialStall = (speedDiff > ENCODER_STALL_THRESHOLD) && 
+                       (higherSpeed > ENCODER_MIN_SPEED) &&
+                       (lowerSpeed < ENCODER_MIN_SPEED * 3); // Cambiado de *2 a *3
+  
+  if (potentialStall) {
+    if (!stallDetectedByEncoders) {
+      stallDetectedByEncoders = true;
+      stallDetectionTime = currentTime;
+      Serial.print("⚠️ ATASCO POTENCIAL detectado - Diff: ");
+      Serial.print(speedDiff, 1);
+      Serial.println("%");
+    } 
+    else if (currentTime - stallDetectionTime > ENCODER_CONFIRMATION_TIME) {
+      // Atasco confirmado
+      Serial.println("🚨 ATASCO CONFIRMADO POR ENCODERS");
+      Serial.print("   Izquierdo: ");
+      Serial.print(leftAvg, 1);
+      Serial.print(" RPM, Derecho: ");
+      Serial.print(rightAvg, 1);
+      Serial.print(" RPM, Diferencia: ");
+      Serial.print(speedDiff, 1);
+      Serial.println("%");
+      
+      // Determinar tipo de atasco basado en qué encoder está atascado
+      uint8_t stallType = 0x01; // Retroceso simple por defecto
+      
+      if (leftAvg < rightAvg) {
+        // Motor izquierdo atascado
+        stallType = 0x02; // Retroceso + giro derecha
+        Serial.println("   🔄 Motor IZQUIERDO atascado");
+      } else {
+        // Motor derecho atascado
+        stallType = 0x03; // Retroceso + giro izquierda
+        Serial.println("   🔄 Motor DERECHO atascado");
+      }
+      
+      // Enviar alerta de atasco
+      sendI2CAlert(0x90, stallType);
+      
+      // Ejecutar maniobra
+      executeStallRecoveryManeuver(stallType);
+      
+      // Resetear detección
+      stallDetectedByEncoders = false;
+    }
+  } 
+  else {
+    stallDetectedByEncoders = false;
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 checkEncoderStallSimple(): Método simplificado y robusto para detección de atascos
+// --------------------------------------------------------------------------------------------------
+void checkEncoderStallSimple() {
+  static unsigned long lastStallCheck = 0;
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastStallCheck < 1000) return; // Chequear cada segundo
+  lastStallCheck = currentTime;
+  
+  // Leer contadores de manera segura
+  unsigned long currentLeftCount, currentRightCount;
+  noInterrupts();
+  currentLeftCount = leftEncoderCount;
+  currentRightCount = rightEncoderCount;
+  interrupts();
+  
+  // Calcular pulsos desde la última verificación
+  unsigned long leftDelta = currentLeftCount - lastLeftCount;
+  unsigned long rightDelta = currentRightCount - lastRightCount;
+  
+  // Guardar para próxima verificación
+  lastLeftCount = currentLeftCount;
+  lastRightCount = currentRightCount;
+  
+  // Detección MUCHO más simple y robusta
+  if (leftDelta == 0 && rightDelta > 10) {
+    // Motor izquierdo detenido, derecho girando
+    Serial.println("🚨 ATASCO SIMPLE: Motor izquierdo bloqueado");
+    Serial.print("   Izq: ");
+    Serial.print(leftDelta);
+    Serial.print(" pulsos, Der: ");
+    Serial.println(rightDelta);
+    sendI2CAlert(0x90, 0x02); // Retroceso + giro derecha
+    executeStallRecoveryManeuver(0x02);
+  } 
+  else if (rightDelta == 0 && leftDelta > 10) {
+    // Motor derecho detenido, izquierdo girando
+    Serial.println("🚨 ATASCO SIMPLE: Motor derecho bloqueado");
+    Serial.print("   Izq: ");
+    Serial.print(leftDelta);
+    Serial.print(" pulsos, Der: ");
+    Serial.println(rightDelta);
+    sendI2CAlert(0x90, 0x03); // Retroceso + giro izquierda
+    executeStallRecoveryManeuver(0x03);
+  } 
+  else if (abs((int)leftDelta - (int)rightDelta) > getMaxUL(leftDelta, rightDelta) * 0.8) {
+    // Diferencia extrema (80%)
+    Serial.println("🚨 ATASCO SIMPLE: Diferencia extrema de velocidad");
+    Serial.print("   Izq: ");
+    Serial.print(leftDelta);
+    Serial.print(" pulsos, Der: ");
+    Serial.println(rightDelta);
+    sendI2CAlert(0x90, 0x01); // Retroceso simple
+    executeStallRecoveryManeuver(0x01);
+  }
+  
+  // Mostrar diagnóstico de encoders
+  static unsigned long lastEncoderDiag = 0;
+  if (currentTime - lastEncoderDiag > 3000) {
+    lastEncoderDiag = currentTime;
+    Serial.print("🎛️ DIAG Encoders - Total L: ");
+    Serial.print(currentLeftCount);
+    Serial.print(", R: ");
+    Serial.print(currentRightCount);
+    Serial.print(" | Delta L: ");
+    Serial.print(leftDelta);
+    Serial.print(", R: ");
+    Serial.print(rightDelta);
+    Serial.println(" pulsos");
+  }
+}
+
+// ==================================================================================================
+// 🧭 SISTEMA MPU6050 - FILTRO KALMAN Y DETECCIÓN MEJORADA
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔧 initMPU6050(): Inicializa sensor MPU6050 en canal 1 - VERSIÓN MEJORADA
+// --------------------------------------------------------------------------------------------------
+bool initMPU6050() {
+  selectI2CChannel(MPU6050_CHANNEL);
+  
+  // Escanear ambas direcciones posibles
+  uint8_t mpuAddress = MPU6050_DEFAULT_ADDR;
+  Wire.beginTransmission(mpuAddress);
+  if (Wire.endTransmission() != 0) {
+    mpuAddress = MPU6050_ALT_ADDR;
+    Wire.beginTransmission(mpuAddress);
+    if (Wire.endTransmission() != 0) {
+      Serial.println("❌ MPU6050 NO ENCONTRADO - Deshabilitando");
+      return false;
+    }
+    Serial.println("✅ MPU6050 encontrado en dirección alternativa 0x69");
+  } else {
+    Serial.println("✅ MPU6050 encontrado en dirección por defecto 0x68");
+  }
+  
+  // CORRECCIÓN: No es necesario recrear el objeto, la librería detecta la dirección automáticamente
+  // Solo necesitamos inicializarlo correctamente
+  
+  // CORRECCIÓN: La función begin() de la librería MPU6050_tockn no retorna booleano
+  // Inicializar MPU6050 con librería
+  mpu6050.begin();
+  
+  // Verificar si la inicialización fue exitosa
+  // Podemos intentar leer un registro para verificar
+  delay(100);
+  
+  // Intentar leer temperatura (prueba de comunicación)
+  Wire.beginTransmission(mpuAddress);
+  Wire.write(0x41); // Registro de temperatura
+  if (Wire.endTransmission() != 0) {
+    Serial.println("❌ Error comunicando con MPU6050 después de begin()");
+    return false;
+  }
+  
+  // Calibración más conservadora
+  Serial.println("📈 Calibrando MPU6050 (NO MOVER robot por 2 segundos)...");
+  delay(2000);
+  
+  // Realizar calibración con múltiples muestras
+  mpu6050.calcGyroOffsets(true); // Calibración con salida serial
+  
+  // Tomar muestras adicionales para estabilizar
+  for(int i = 0; i < 50; i++) {
+    mpu6050.update();
+    delay(20);
+  }
+  
+  // Inicializar variables Kalman con nuevos parámetros
+  kalmanAngle = 0.0;
+  kalmanBias = 0.0;
+  kalmanP[0][0] = 0.0;
+  kalmanP[0][1] = 0.0;
+  kalmanP[1][0] = 0.0;
+  kalmanP[1][1] = 0.0;
+  
+  // Inicializar historial de vibración
+  for (int i = 0; i < 5; i++) {
+    vibrationHistory[i] = 0.0;
+  }
+  vibIndex = 0;
+  
+  Serial.println("✅ MPU6050 inicializado con filtro Kalman mejorado");
+  Serial.print("   Parámetros Kalman: Q=");
+  Serial.print(KALMAN_Q, 4);
+  Serial.print(", R=");
+  Serial.print(KALMAN_R, 4);
+  Serial.println();
+  Serial.println("   Función: Detección inclinación y vibración con confirmación");
+  
+  return true;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎯 kalmanFilter(): Implementación de filtro de Kalman para ángulo
+// --------------------------------------------------------------------------------------------------
+float kalmanFilter(float newAngle, float newRate, float dt) {
+  // Predicción
+  kalmanAngle += dt * (newRate - kalmanBias);
+  
+  kalmanP[0][0] += dt * (dt * kalmanP[1][1] - kalmanP[0][1] - kalmanP[1][0] + KALMAN_Q);
+  kalmanP[0][1] -= dt * kalmanP[1][1];
+  kalmanP[1][0] -= dt * kalmanP[1][1];
+  kalmanP[1][1] += KALMAN_R * dt;
+  
+  // Actualización
+  float y = newAngle - kalmanAngle;
+  float S = kalmanP[0][0] + KALMAN_R;
+  float K[2];
+  K[0] = kalmanP[0][0] / S;
+  K[1] = kalmanP[1][0] / S;
+  
+  kalmanAngle += K[0] * y;
+  kalmanBias += K[1] * y;
+  
+  float P00_temp = kalmanP[0][0];
+  float P01_temp = kalmanP[0][1];
+  
+  kalmanP[0][0] -= K[0] * P00_temp;
+  kalmanP[0][1] -= K[0] * P01_temp;
+  kalmanP[1][0] -= K[1] * P00_temp;
+  kalmanP[1][1] -= K[1] * P01_temp;
+  
+  return kalmanAngle;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📊 readMPU6050Data(): Lee y procesa datos del MPU6050 - VERSIÓN MEJORADA
+// --------------------------------------------------------------------------------------------------
+void readMPU6050Data() {
+  selectI2CChannel(MPU6050_CHANNEL);
+  
+  static unsigned long lastMPUTime = 0;
+  unsigned long currentTime = millis();
+  float dt = (currentTime - lastMPUTime) / 1000.0; // Segundos
+  
+  // Asegurar que dt no sea 0 o negativo
+  if (dt <= 0) dt = 0.01;
+  lastMPUTime = currentTime;
+  
+  // Actualizar lectura
+  mpu6050.update();
+  
+  // Obtener ángulos de Euler
+  float roll = mpu6050.getAngleX();  // Inclinación lateral
+  float pitch = mpu6050.getAngleY(); // Inclinación frontal/trasera
+  
+  // Obtener aceleración
+  float accelX = mpu6050.getAccX();
+  float accelY = mpu6050.getAccY();
+  float accelZ = mpu6050.getAccZ();
+  
+  // Obtener velocidad angular
+  float gyroX = mpu6050.getGyroX();
+  
+  // Aplicar filtro de Kalman al ángulo de inclinación (roll)
+  float filteredRoll = kalmanFilter(roll, gyroX, dt);
+  
+  // Calcular nivel de vibración usando promedio móvil
+  float accelDelta = abs(accelX - lastAccelX) + 
+                     abs(accelY - lastAccelY) + 
+                     abs(accelZ - lastAccelZ);
+  
+  // Actualizar historial de vibración
+  vibrationHistory[vibIndex] = accelDelta / getMaxFloat(dt, 0.01f);
+  vibIndex = (vibIndex + 1) % 5;
+  
+  // Calcular promedio móvil de vibración
+  float avgVibration = 0;
+  for (int i = 0; i < 5; i++) {
+    avgVibration += vibrationHistory[i];
+  }
+  avgVibration /= 5;
+  vibrationLevel = avgVibration;
+  
+  // Actualizar valores anteriores
+  lastAccelX = accelX;
+  lastAccelY = accelY;
+  lastAccelZ = accelZ;
+  
+  // DETECCIÓN DE INCLINACIÓN CON CONFIRMACIÓN TEMPORAL
+  if (abs(filteredRoll) > TILT_THRESHOLD) {
+    if (!tiltDetected) {
+      if (tiltStartTime == 0) {
+        // Primera detección, iniciar temporizador
+        tiltStartTime = currentTime;
+        Serial.print("⚠️ Inclinación inicial detectada: ");
+        Serial.print(filteredRoll, 1);
+        Serial.println("° (esperando confirmación...)");
+      } 
+      else if (currentTime - tiltStartTime > 500) {
+        // Confirmación después de 500ms
+        tiltDetected = true;
+        tiltAngle = filteredRoll;
+        
+        // Calcular ajuste de velocidad
+        int speedModifier = map(constrain(abs(tiltAngle), TILT_THRESHOLD, 45), 
+                               TILT_THRESHOLD, 45, 70, 40);
+        
+        Serial.print("✅ Inclinación CONFIRMADA: ");
+        Serial.print(tiltAngle, 1);
+        Serial.print("° → Velocidad: ");
+        Serial.print(speedModifier);
+        Serial.println("%");
+        
+        sendI2CAlert(0x92, (uint8_t)constrain(abs(tiltAngle), 0, 90));
+        sendI2CAlert(0x94, (uint8_t)speedModifier);
+      }
+    } else {
+      // Actualizar ángulo si ya estaba detectado
+      tiltAngle = filteredRoll;
+    }
+  } 
+  else {
+    // Inclinación normalizada
+    if (tiltDetected) {
+      tiltDetected = false;
+      tiltStartTime = 0;
+      Serial.println("✅ Inclinación normalizada");
+      sendI2CAlert(0x94, 100); // Velocidad 100%
+    }
+  }
+  
+  // DETECCIÓN DE TERRENO IRREGULAR CON CONFIRMACIÓN TEMPORAL
+  if (vibrationLevel > VIBRATION_THRESHOLD) {
+    if (!roughTerrainDetected) {
+      if (vibrationStartTime == 0) {
+        // Primera detección, iniciar temporizador
+        vibrationStartTime = currentTime;
+        Serial.print("⚠️ Vibración inicial detectada: ");
+        Serial.print(vibrationLevel, 3);
+        Serial.println("g (esperando confirmación...)");
+      } 
+      else if (currentTime - vibrationStartTime > 300) {
+        // Confirmación después de 300ms
+        roughTerrainDetected = true;
+        terrainLevel = (uint8_t)constrain(vibrationLevel * 10, 1, 10);
+        
+        // Calcular ajuste de velocidad según nivel de vibración
+        int speedModifier = 80 - (terrainLevel * 5);
+        speedModifier = constrain(speedModifier, 40, 80);
+        
+        Serial.print("✅ Terreno irregular CONFIRMADO - Nivel: ");
+        Serial.print(terrainLevel);
+        Serial.print("/10, Vibración: ");
+        Serial.print(vibrationLevel, 2);
+        Serial.print("g → Velocidad: ");
+        Serial.print(speedModifier);
+        Serial.println("%");
+        
+        sendI2CAlert(0x91, terrainLevel);
+        sendI2CAlert(0x94, (uint8_t)speedModifier);
+      }
+    } else {
+      // Actualizar nivel si ya estaba detectado
+      terrainLevel = (uint8_t)constrain(vibrationLevel * 10, 1, 10);
+    }
+  } 
+  else {
+    // Terreno normalizado
+    if (roughTerrainDetected) {
+      roughTerrainDetected = false;
+      vibrationStartTime = 0;
+      Serial.println("✅ Terreno normalizado");
+      sendI2CAlert(0x94, 100); // Velocidad 100%
+    }
+  }
+  
+  // Debug periódico (cada 10 segundos)
+  static unsigned long lastMPUDebug = 0;
+  if (currentTime - lastMPUDebug > 10000) {
+    lastMPUDebug = currentTime;
+    
+    Serial.print("🧭 MPU6050 - Roll: ");
+    Serial.print(filteredRoll, 1);
+    Serial.print("°, Pitch: ");
+    Serial.print(pitch, 1);
+    Serial.print("°, Vibración: ");
+    Serial.print(vibrationLevel, 3);
+    Serial.print("g, Inclinación: ");
+    Serial.print(tiltDetected ? "SI" : "NO");
+    Serial.print(", Terreno irregular: ");
+    Serial.print(roughTerrainDetected ? "SI" : "NO");
+    Serial.println();
+  }
+}
+
+// ==================================================================================================
+// 🚨 SISTEMA DE MANIOBRAS ANTI-ATASCAMIENTO
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔄 executeStallRecoveryManeuver(): Ejecuta maniobra de recuperación
+// --------------------------------------------------------------------------------------------------
+void executeStallRecoveryManeuver(uint8_t maneuverType) {
+  static unsigned long lastManeuverTime = 0;
+  const unsigned long MANEUVER_COOLDOWN = 5000; // 5 segundos entre maniobras
+  
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastManeuverTime < MANEUVER_COOLDOWN) {
+    return;
+  }
+  
+  lastManeuverTime = currentTime;
+  stallManeuverCount++;
+  
+  Serial.print("🔄 EJECUTANDO MANIOBRA ANTI-ATASCAMIENTO #");
+  Serial.println(stallManeuverCount);
+  Serial.print("   Tipo: 0x");
+  Serial.println(maneuverType, HEX);
+  
+  // Enviar comando de maniobra al Arduino
+  sendI2CAlert(0x93, maneuverType);
+  
+  // Resetear contadores de encoders después de maniobra
+  // Leer de manera segura primero
+  noInterrupts();
+  leftEncoderCount = 0;
+  rightEncoderCount = 0;
+  interrupts();
+  
+  lastLeftCount = 0;
+  lastRightCount = 0;
+  
+  // Pequeña pausa para permitir que la maniobra se complete
+  delay(100);
+  
+  Serial.println("✅ Maniobra enviada al Arduino");
+}
+
+// ==================================================================================================
+// 🔍 FUNCIONES EXISTENTES (MODIFICADAS)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔍 checkAbyss(): Verifica abismo - CON LÓGICA INVERSA CORREGIDA
+// --------------------------------------------------------------------------------------------------
+bool checkAbyss() {
+  bool sensor0 = digitalRead(LINE0);
+  bool sensor1 = digitalRead(LINE1);  
+  bool sensor2 = digitalRead(LINE2);
+  bool sensor3 = digitalRead(LINE3);
+  
+  // DEBUG: Mostrar estado de sensores (cada 3 segundos)
+  static unsigned long lastDebugTime = 0;
+  unsigned long currentTime = millis();
+  if (currentTime - lastDebugTime > 3000) {
+    lastDebugTime = currentTime;
+    Serial.print("📊 Sensores línea [INVERSO]: ");
+    Serial.print(sensor0 ? "A " : "S ");
+    Serial.print(sensor1 ? "A " : "S ");
+    Serial.print(sensor2 ? "A " : "S ");
+    Serial.println(sensor3 ? "A" : "S");
+  }
+  
+  bool abyssDetected = (sensor0 == HIGH || sensor1 == HIGH || 
+                       sensor2 == HIGH || sensor3 == HIGH);
+  
+  return abyssDetected;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🔍 readStableIR(): Lee sensor IR con filtro
+// --------------------------------------------------------------------------------------------------
+bool readStableIR(uint8_t pin) {
+  bool readings[3];
+  for (int i = 0; i < 3; i++) {
+    readings[i] = digitalRead(pin) == LOW;
+    delayMicroseconds(100);
+  }
+  return (readings[0] && readings[1] && readings[2]);
+}
+
+// ==================================================================================================
+// 🧠 setup(): Configuración inicial COMPLETA MEJORADA
+// ==================================================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  
+  Serial.println("================================================");
+  Serial.println("🚀 ESP32-WROOM - SISTEMA COMPLETO REDISEÑADO");
+  Serial.println("📌 ENCODERS + MPU6050 + PROTECCIÓN BATERÍA + VL53L0X (SIEMPRE ACTIVO)");
+  Serial.println("🔧 VERSIÓN MEJORADA CON DETECCIÓN ROBUSTA");
+  Serial.println("================================================");
+  
+  // Iniciar I2C principal
+  Wire.setPins(I2C_SDA, I2C_SCL);
+  Wire.begin();
+  Serial.println("✅ I2C inicializado en pines 21(SDA) y 22(SCL)");
+  Serial.println("   - Arduino Uno: dirección 8 (esclavo)");
+  Serial.println("   - PCA9548A: dirección 0x70 (multiplexor)");
+  
+  // Escanear bus I2C principal
+  Serial.println("🔍 Escaneando bus I2C principal...");
+  scanI2CDevices(0xFF);
+  
+  // Inicializar multiplexor y sensores I2C
+  Serial.println("🔄 Inicializando multiplexor PCA9548A...");
+  
+  // 1. Inicializar INA219 para protección de batería
+  Serial.println("🔌 Inicializando INA219 en canal 0...");
+  if (!initINA219()) {
+    Serial.println("❌ FALLÓ INA219 - Continuando sin protección batería");
+  } else {
+    Serial.println("✅ INA219 configurado para protección batería");
+    Serial.println("   Monitor de energía activado cada 2 segundos");
+  }
+  
+  // 2. Inicializar MPU6050 para inclinación/vibración
+  Serial.println("🧭 Inicializando MPU6050 en canal 1...");
+  if (!initMPU6050()) {
+    Serial.println("❌ FALLÓ MPU6050 - Continuando sin control inclinación");
+  }
+  
+  // 3. Inicializar VL53L0X para sistema vigía - SIEMPRE ACTIVO
+  Serial.println("🔦 Inicializando VL53L0X en canal 7 (MODO SIEMPRE ACTIVO)...");
+  if (!initVL53L0X()) {
+    Serial.println("❌ FALLÓ VL53L0X - Sistema vigía deshabilitado");
+    vl53l0xInitialized = false;
+  } else {
+    vl53l0xInitialized = true;
+    Serial.println("✅ VL53L0X configurado como SISTEMA VIGÍA - SIEMPRE ACTIVO");
+    Serial.println("   Mediciones continuas cada 100ms");
+    Serial.println("   Umbral detección: <14cm");
+    Serial.println("   Enviará alertas al Arduino cuando detecte objetos <14cm");
+    Serial.println("   El Arduino decidirá si actuar según el modo actual");
+  }
+  
+  // Escanear todos los canales del multiplexor
+  Serial.println("🔍 Escaneando canales del multiplexor:");
+  for (int channel = 0; channel < 8; channel++) {
+    scanI2CDevices(channel);
+  }
+  
+  // 4. Configurar sensores de línea (abismos)
+  pinMode(LINE0, INPUT);
+  pinMode(LINE1, INPUT);
+  pinMode(LINE2, INPUT);
+  pinMode(LINE3, INPUT);
+  Serial.println("✅ Sensores de línea configurados (LÓGICA INVERSA)");
+  
+  // 5. Configurar sensores IR laterales
+  pinMode(LEFT_IR_BARRIER, INPUT);
+  pinMode(RIGHT_IR_BARRIER, INPUT);
+  Serial.println("✅ Sensores IR laterales configurados");
+  
+  // 6. Configurar ENCODERS LM393 con interrupciones
+  pinMode(ENCODER_LEFT_FRONT, INPUT_PULLUP);
+  pinMode(ENCODER_RIGHT_REAR, INPUT_PULLUP);
+  
+  attachInterrupt(digitalPinToInterrupt(ENCODER_LEFT_FRONT), encoderLeftISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_RIGHT_REAR), encoderRightISR, FALLING);
+  
+  Serial.println("✅ Encoders LM393 configurados con interrupciones");
+  Serial.println("   - Encoder Izquierdo: GPIO32");
+  Serial.println("   - Encoder Derecho: GPIO33");
+  Serial.println("   - Pulsos/Revolución: 20");
+  Serial.println("   - Sistema de detección: Doble método (avanzado + simple)");
+  
+  // Inicializar arrays de velocidad
+  for (int i = 0; i < ENCODER_SAMPLE_WINDOW; i++) {
+    leftSpeedHistory[i] = 0.0;
+    rightSpeedHistory[i] = 0.0;
+  }
+  
+  // 7. Watchdog Timer
+  esp_task_wdt_config_t wdt_config = {
+      .timeout_ms = 5000,
+      .idle_core_mask = (1 << 0) | (1 << 1),
+      .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdt_config);
+  esp_task_wdt_add(NULL);
+  Serial.println("✅ Watchdog Timer configurado (5 segundos)");
+  
+  // 8. Inicializar sistema de batería
+  batteryVoltage = 0.0;
+  batteryCurrent = 0.0;
+  batteryPower = 0.0;
+  batteryLowWarning = false;
+  batteryCriticalStop = false;
+  lastVoltageCheck = 0;
+  batteryWarningCount = 0;
+  lastEnergyDisplay = 0;
+  
+  // 9. Inicializar contadores de encoders
+  lastLeftCount = 0;
+  lastRightCount = 0;
+  lastSimpleStallCheck = 0;
+  
+  // 10. Inicializar temporizadores MPU6050
+  tiltStartTime = 0;
+  vibrationStartTime = 0;
+  
+  // 11. Inicializar sistema vigía - SIEMPRE ACTIVO
+  lastVL53L0XMeasure = 0;
+  lastVL53L0XAlert = 0;
+  vl53l0xAlertActive = false;
+  vl53l0xAlertSent = false;
+  vl53l0xDistance = 0.0;
+  
+  Serial.println("================================================");
+  Serial.println("📊 PARÁMETROS SISTEMA COMPLETO MEJORADO:");
+  Serial.println("🔋 PROTECCIÓN BATERÍA (INA219):");
+  Serial.println("   • Monitor en tiempo real cada 2 segundos");
+  Serial.println("   • Batería 2S LIPO: 7.4V nominal");
+  Serial.println("   • Cargada: 8.4V (4.2V x 2)");
+  Serial.println("   • Advertencia: < 7.2V (3.6V x 2)");
+  Serial.println("   • Crítico: < 6.8V (3.4V x 2) - PARADA TOTAL");
+  Serial.println("   • Reactivación: > 7.5V con baterías nuevas");
+  Serial.println("");
+  Serial.println("🎛️ DETECCIÓN ATASCO MEJORADA (ENCODERS LM393):");
+  Serial.println("   • Sistema DOBLE: Avanzado + Simple");
+  Serial.println("   • Método Simple: Chequeo cada segundo");
+  Serial.println("   • Detección por: 0 pulsos vs >10 pulsos");
+  Serial.println("   • Diferencia extrema: >80%");
+  Serial.println("   • Maniobras: Retroceso controlado con giros");
+  Serial.println("");
+  Serial.println("🧭 CONTROL INCLINACIÓN MEJORADO (MPU6050 + Kalman):");
+  Serial.println("   • Filtro Kalman: Q=0.003, R=0.5 (OPTIMIZADO)");
+  Serial.println("   • Inclinación crítica: >15° (confirmación 500ms)");
+  Serial.println("   • Ajuste velocidad: 70% a 40% según inclinación");
+  Serial.println("   • Detección vibración: >0.5g (confirmación 300ms)");
+  Serial.println("   • Promedio móvil: 5 muestras para vibración");
+  Serial.println("");
+  Serial.println("🔦 SISTEMA VIGÍA (VL53L0X) - MODO SIEMPRE ACTIVO:");
+  Serial.println("   • Sensor láser en torre fija de 15cm");
+  Serial.println("   • Canal 7 del multiplexor, dirección 0x29");
+  Serial.println("   • Mediciones CONTINUAS (cada 100ms)");
+  Serial.println("   • Umbral detección: <14cm");
+  Serial.println("   • Envía alertas SIEMPRE, el Arduino decide si actuar");
+  Serial.println("   • Alerta: Comando 0xA2 con distancia x10");
+  Serial.println("================================================");
+  Serial.println("🚀 Sistema COMPLETAMENTE inicializado y listo");
+  Serial.println("   Monitor de energía: ACTIVADO");
+  Serial.println("   Sistema anti-atascamiento: ACTIVADO");
+  Serial.println("   Control de inclinación: ACTIVADO");
+  Serial.println("   Sistema vigía VL53L0X: SIEMPRE ACTIVO");
+  Serial.println("================================================");
+  
+  // Mostrar primera lectura de energía
+  delay(1000);
+  displayEnergyMonitor();
+}
+
+// ==================================================================================================
+// 🔄 loop(): Bucle principal COMPLETO MEJORADO
+// ==================================================================================================
+void loop() {
+  esp_task_wdt_reset(); // Reset del Watchdog
+
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastScan < scanInterval) {
+    delay(1);
+    return;
+  }
+  lastScan = currentTime;
+  
+  // === SECUENCIA DE MONITOREO (priorizada) ===
+  
+  // 1. PROTECCIÓN DE BATERÍA (MÁXIMA PRIORIDAD)
+  readPowerData();
+  checkBatteryStatus();
+  displayEnergyMonitor(); // Mostrar monitor de energía cada 2 segundos
+  
+  // Si batería es crítica, detener todo monitoreo adicional
+  if (batteryCriticalStop) {
+    Serial.println("⏸️ Sistema en pausa - Batería CRÍTICA");
+    delay(1000);
+    return;
+  }
+  
+  // 2. SISTEMA VIGÍA VL53L0X - SIEMPRE ACTIVO (sin condición)
+  if (vl53l0xInitialized) {
+    checkVL53L0XAlert();
+  }
+  
+  // 3. ENCODERS - Detección de atasco (AMBOS MÉTODOS)
+  calculateEncoderSpeeds();
+  checkEncoderStall();       // Método avanzado
+  checkEncoderStallSimple(); // Método simple y robusto
+  
+  // 4. MPU6050 - Inclinación y vibración
+  readMPU6050Data();
+  
+  // 5. DETECCIÓN DE ABISMO (SENSORES LÍNEA)
+  if (checkAbyss()) {
+    if (!abyssAlertSent && (currentTime - lastAbyssAlertTime > ALERT_COOLDOWN)) {
+      sendI2CAlertSingle(0x01);
+      abyssAlertSent = true;
+      lastAbyssAlertTime = currentTime;
+    }
+  } else {
+    abyssAlertSent = false;
+  }
+
+  // 6. DETECCIÓN OBSTÁCULO LATERAL IZQUIERDO
+  bool leftBlocked = readStableIR(LEFT_IR_BARRIER);
+  if (leftBlocked) {
+    if (!leftObstacleAlertSent && (currentTime - lastLeftAlertTime > ALERT_COOLDOWN)) {
+      sendI2CAlertSingle(0x02);
+      leftObstacleAlertSent = true;
+      lastLeftAlertTime = currentTime;
+    }
+  } else {
+    leftObstacleAlertSent = false;
+  }
+
+  // 7. DETECCIÓN OBSTÁCULO LATERAL DERECHO
+  bool rightBlocked = readStableIR(RIGHT_IR_BARRIER);
+  if (rightBlocked) {
+    if (!rightObstacleAlertSent && (currentTime - lastRightAlertTime > ALERT_COOLDOWN)) {
+      sendI2CAlertSingle(0x03);
+      rightObstacleAlertSent = true;
+      lastRightAlertTime = currentTime;
+    }
+  } else {
+    rightObstacleAlertSent = false;
+  }
+
+  // DIAGNÓSTICO PERIÓDICO DEL SISTEMA
+  static unsigned long lastSystemDiag = 0;
+  if (currentTime - lastSystemDiag > 10000) { // Cada 10 segundos
+    lastSystemDiag = currentTime;
+    
+    Serial.println("📊 ========= DIAGNÓSTICO DEL SISTEMA =========");
+    // Leer contadores de manera segura
+    unsigned long currentLeftCount, currentRightCount;
+    noInterrupts();
+    currentLeftCount = leftEncoderCount;
+    currentRightCount = rightEncoderCount;
+    interrupts();
+    
+    Serial.print("   Encoders totales: L=");
+    Serial.print(currentLeftCount);
+    Serial.print(", R=");
+    Serial.println(currentRightCount);
+    Serial.print("   Inclinación detectada: ");
+    Serial.println(tiltDetected ? "SI" : "NO");
+    Serial.print("   Terreno irregular: ");
+    Serial.println(roughTerrainDetected ? "SI" : "NO");
+    Serial.print("   Maniobras ejecutadas: ");
+    Serial.println(stallManeuverCount);
+    Serial.print("   Alertas batería: ");
+    Serial.println(batteryWarningCount);
+    Serial.print("   VL53L0X (SIEMPRE ACTIVO): ");
+    Serial.print("Dist: ");
+    Serial.print(vl53l0xDistance, 1);
+    Serial.print("cm | Alerta: ");
+    Serial.print(vl53l0xAlertActive ? "SI" : "NO");
+    Serial.println();
+    Serial.println("========================================");
+  }
+
+  // Pequeña pausa para estabilidad
+  delay(5);
+}
+
+
+/*************************************************************************************************
+ * 🤖 Nii_Didxilao_Arduino_Uno_R3_MPU6050_INA219_01
+ * 📌 Versión CON SISTEMA ANTI-ATASCAMIENTO POR ENCODERS + PROTECCIÓN BATERÍA + VL53L0X (SIEMPRE ACTIVO)
+ * 📅 18 de Marzo de 2026 | Modificado por: Abel 
+ * -------------------------------------------------------------------------------------------------
+ * 🔍 SISTEMA ANTI-ATASCAMIENTO POR ENCODERS + MPU6050 + VL53L0X (SIEMPRE ACTIVO):
+ * 
+ *   📌 COMANDOS I2C RECIBIDOS DEL ESP32:
+ *   ===================================
+ *   0x01: Abismo detectado
+ *   0x02: Obstáculo izquierdo
+ *   0x03: Obstáculo derecho
+ *   0x90: Atasco detectado por encoders (tipo en segundo byte)
+ *   0x91: Terreno irregular (nivel en segundo byte)
+ *   0x92: Inclinación detectada (ángulo en segundo byte)
+ *   0x93: Ejecutar maniobra anti-atascamiento (tipo en segundo byte)
+ *   0x94: Ajustar velocidad (porcentaje en segundo byte)
+ *   0x95: Alerta batería baja (nivel en segundo byte)
+ *   0x96: Emergencia batería crítica - DETENER TODO
+ *   0x97: Batería OK - Resetear sistema
+ *   0xA2: Alerta VL53L0X - Objeto cercano detectado (distancia en segundo byte) - SIEMPRE ACTIVO
+ *
+ *   📌 MANIOBRAS ANTI-ATASCAMIENTO (ACTIVADAS POR ENCODERS):
+ *   =======================================================
+ *   SOLO ACTIVAS EN MODO EXPLORACIÓN (A):
+ *   1. Retroceso controlado (800ms) a velocidad reducida
+ *   2. Retroceso + giro izquierda 60° (800ms + 400ms)
+ *   3. Retroceso + giro derecha 60° (800ms + 400ms)
+ *   
+ *   📌 SISTEMA VIGÍA VL53L0X (NUEVO - SIEMPRE ACTIVO):
+ *   =================================================
+ *   • Sensor láser en torre fija de 15cm (conectado al ESP32, canal 7)
+ *   • SIEMPRE ACTIVO - El ESP32 mide continuamente
+ *   • Detecta objetos a <14cm y ENVÍA ALERTA SIEMPRE (comando 0xA2)
+ *   • El Arduino RECIBE la alerta y SOLO ACTÚA en modo exploración
+ *   • En otros modos, ignora la alerta (solo la registra)
+ *   
+ *   📌 VELOCIDADES OPTIMIZADAS:
+ *   ==========================
+ *   • Velocidad normal: 80 → 100 (incremento moderado)
+ *   • Velocidad precaución: 70 → 85
+ *   • Velocidad evasión: 140/160 → 170/180
+ *   • Velocidad giros aleatorios: 100 → 120
+ *   • Velocidades equilibradas para mejor control
+ *   
+ *   📌 PROTECCIÓN DE BATERÍA (INA219):
+ *   ==================================
+ *   • Nivel Bajo (7.2V - 6.8V): Advertencia sonora/luces
+ *   • Nivel Crítico (<6.8V): Parada total + luces rojas parpadeantes
+ *   • Solo se reactiva con batería nueva (>7.5V)
+ * 
+ *   📌 MEJORAS IMPLEMENTADAS:
+ *   ========================
+ *   • Timeout en maniobras anti-atascamiento (3 segundos máximo)
+ *   • Diagnóstico periódico en monitor serial
+ *   • Sistema de recuperación más robusto
+ *   • VL53L0X SIEMPRE ACTIVO - decisiones en Arduino
+ *   • Umbral detección VL53L0X: 14cm
+ *   • Velocidades OPTIMIZADAS para mejor equilibrio
+ * 
+ *   ⚠️ NOTA IMPORTANTE:
+ *   ==================
+ *   Los pines A4 (SDA) y A5 (SCL) están configurados como INPUT
+ *   con pull-ups DESHABILITADAS porque el circuito utiliza un
+ *   conversor de nivel PCA9306 con resistencias pull-up externas
+ *   de 10KΩ en la placa DEVKIT V1. Esto evita conflictos de pull-ups.
+ *************************************************************************************************/
+
+// ==================================================================================================
+// 📦 INCLUSIÓN DE LIBRERÍAS
+// ==================================================================================================
+#include <Servo.h>              // Librería para controlar servomotores
+#include <Adafruit_NeoPixel.h>  // Librería para controlar tiras de LEDs NeoPixel
+#include <Wire.h>               // Librería para comunicación I2C (modo esclavo)
+
+// ==================================================================================================
+// 🔧 CONFIGURACIÓN DE HARDWARE - PINES Y PARÁMETROS
+// ==================================================================================================
+
+// --- CONFIGURACIÓN DE NEOPIXEL ---
+#define NEOPIXEL_PIN  A2  // Define el pin analógico A2 como salida de datos para los NeoPixels
+#define NUMPIXELS     3   // Define el número total de LEDs en la tira (¡SOLO 3!)
+Adafruit_NeoPixel pixels(NUMPIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800); // Inicializa objeto NeoPixel
+
+// --- CONFIGURACIÓN DEL BUZZER ---
+#define BUZZER_PIN    A1  // Define el pin analógico A1 como salida para el buzzer pasivo
+
+// --- SENSORES AÑADIDOS EN MEJORAS ---
+#define SOUND_SENSOR_PIN 11  // Pin digital del sensor de sonido KY-037 (salida digital D0)
+#define LDR_SENSOR_PIN   A0  // Pin analógico del sensor de luz LDR
+
+// --- PARÁMETROS CONFIGURABLES ---
+const unsigned long explorationTime = 120000; // Tiempo de exploración en modo autónomo: 2 minutos (en milisegundos)
+const int darknessThreshold = 300; // Umbral de oscuridad para el LDR (valores mayores indican poca luz)
+
+// ==================================================================================================
+// 🎵 DEFINICIONES DE NOTAS MUSICALES (FRECUENCIAS EN Hz)
+// ==================================================================================================
+#define NOTE_B0  31
+#define NOTE_C1  33
+#define NOTE_CS1 35
+#define NOTE_D1  37
+#define NOTE_DS1 39
+#define NOTE_E1  41
+#define NOTE_F1  44
+#define NOTE_FS1 46
+#define NOTE_G1  49
+#define NOTE_GS1 52
+#define NOTE_A1  55
+#define NOTE_AS1 58
+#define NOTE_B1  62
+#define NOTE_C2  65
+#define NOTE_CS2 69
+#define NOTE_D2  73
+#define NOTE_DS2 78
+#define NOTE_E2  82
+#define NOTE_F2  87
+#define NOTE_FS2 93
+#define NOTE_G2  98
+#define NOTE_GS2 104
+#define NOTE_A2  110
+#define NOTE_AS2 117
+#define NOTE_B2  123
+#define NOTE_C3  131
+#define NOTE_CS3 139
+#define NOTE_D3  147
+#define NOTE_DS3 156
+#define NOTE_E3  165
+#define NOTE_F3  175
+#define NOTE_FS3 185
+#define NOTE_G3  196
+#define NOTE_GS3 208
+#define NOTE_A3  220
+#define NOTE_AS3 233
+#define NOTE_B3  247
+#define NOTE_C4  262
+#define NOTE_CS4 277
+#define NOTE_D4  294
+#define NOTE_DS4 311
+#define NOTE_E4  330
+#define NOTE_F4  349
+#define NOTE_FS4 370
+#define NOTE_G4  392
+#define NOTE_GS4 415
+#define NOTE_A4  440
+#define NOTE_AS4 466
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_CS5 554
+#define NOTE_D5  587
+#define NOTE_DS5 622
+#define NOTE_E5  659
+#define NOTE_F5  698
+#define NOTE_FS5 740
+#define NOTE_G5  784
+#define NOTE_GS5 831
+#define NOTE_A5  880
+#define NOTE_AS5 932
+#define NOTE_B5  988
+#define NOTE_C6  1047
+#define NOTE_CS6 1109
+#define NOTE_D6  1175
+#define NOTE_DS6 1245
+#define NOTE_E6  1319
+#define NOTE_F6  1397
+#define NOTE_FS6 1480
+#define NOTE_G6  1568
+#define NOTE_GS6 1661
+#define NOTE_A6  1760
+#define NOTE_AS6 1865
+#define NOTE_B6  1976
+#define NOTE_C7  2093
+#define NOTE_CS7 2217
+#define NOTE_D7  2349
+#define NOTE_DS7 2489
+#define NOTE_E7  2637
+#define NOTE_F7  2794
+#define NOTE_FS7 2960
+#define NOTE_G7  3136
+#define NOTE_GS7 3322
+#define NOTE_A7  3520
+#define NOTE_AS7 3729
+#define NOTE_B7  3951
+#define NOTE_C8  4186
+#define NOTE_CS8 4435
+#define NOTE_D8  4699
+#define NOTE_DS8 4978
+#define REST 0 // Representa una pausa (sin sonido)
+
+// ==================================================================================================
+// 🎭 DECLARACIÓN DE OBJETOS Y VARIABLES GLOBALES
+// ==================================================================================================
+
+// --- OBJETOS DE CONTROL ---
+Servo servo_10; // Objeto para controlar el servomotor conectado al pin 10
+
+// --- CONSTANTES PARA SENSORES DE LÍNEA LOCALES ---
+#define LINE_BLACK 0  // Valor leído cuando el sensor detecta superficie negra (abismo)
+#define LINE_WHITE 1  // Valor leído cuando el sensor detecta superficie blanca (superficie)
+
+// --- VARIABLES PARA PROCESAMIENTO DE COMANDOS BLUETOOTH (BLE) ---
+String BLE_value = "";        // Almacena el comando completo recibido por Bluetooth
+String BLE_value_temp = "";   // Almacena caracteres entrantes hasta que se recibe el delimitador '#'
+
+// --- VARIABLES PARA SENSORES DE LÍNEA LOCALES ---
+int Left_Tra_Value;   // Valor del sensor de línea izquierdo
+int Center_Tra_Value; // Valor del sensor de línea central
+int Right_Tra_Value;  // Valor del sensor de línea derecho
+
+// --- OTRAS VARIABLES DE ESTADO ---
+int Front_Distance;           // Distancia medida por el sensor ultrasónico frontal
+char IR_Car_Mode = ' ';       // Modo autónomo actual ('A' = evasión, 'Z' = seguimiento)
+boolean IR_Mode_Flag = false; // Bandera que indica si el robot está en modo autónomo
+int speed_value = 150;        // Velocidad base de los motores
+float V_Servo_angle = 90;     // Ángulo actual del servomotor
+
+// ==================================================================================================
+// 🔄 SISTEMA ANTI-ATASCAMIENTO - VARIABLES Y ESTADOS (ACTUALIZADO CON TIMEOUT)
+// ==================================================================================================
+
+// --- CONFIGURACIÓN I2C ---
+#define I2C_ADDRESS 8         // Dirección I2C del Arduino como esclavo
+#define I2C_BUFFER_SIZE 2     // Tamaño del buffer para recibir datos I2C (comando + dato)
+uint8_t i2cBuffer[I2C_BUFFER_SIZE]; // Buffer seguro para almacenar datos I2C
+bool i2cDataReady = false;    // Bandera que indica que hay datos I2C listos para procesar
+
+// --- VARIABLES PARA FUSIÓN DE ALERTAS ---
+static bool globalAbyssDetected = false;        // Abismo detectado (local o remoto)
+static bool leftObstacleDetected = false;       // Obstáculo izquierdo detectado por ESP32 (IR)
+static bool rightObstacleDetected = false;      // Obstáculo derecho detectado por ESP32 (IR)
+static unsigned long lastManeuverTime = 0;      // Última vez que se ejecutó una maniobra
+
+// --- COOLDOWN SINCRONIZADO ---
+const unsigned long MANEUVER_COOLDOWN = 2000;   // Cooldown de 2 segundos (sincronizado con ESP32)
+
+// --- VARIABLES SISTEMA ANTI-ATASCAMIENTO POR ENCODERS ---
+static bool stallDetected = false;              // Atasco detectado por encoders
+static uint8_t stallType = 0;                   // Tipo de atasco
+static bool roughTerrainDetected = false;       // Terreno irregular detectado por MPU6050
+static uint8_t terrainLevel = 0;                // Nivel de irregularidad del terreno
+static bool tiltDetected = false;               // Inclinación detectada por MPU6050
+static uint8_t tiltAngle = 0;                   // Ángulo de inclinación
+static int speedModifier = 100;                 // Porcentaje de velocidad (100% = normal)
+static bool recoveryManeuverActive = false;     // Maniobra de recuperación activa
+static unsigned long maneuverStartTime = 0;     // Tiempo de inicio de maniobra
+
+// --- PARÁMETROS TIMEOUT MANIOBRAS ---
+const unsigned long MANEUVER_TIMEOUT = 3000;    // Timeout de 3 segundos para maniobras
+
+// --- SISTEMA DE PROTECCIÓN DE BATERÍA ---
+static bool batteryLowWarning = false;          // Batería baja (advertencia)
+static bool batteryCriticalStop = false;        // Batería crítica (detener todo)
+static bool batteryAlertActive = false;         // Alerta activa de batería
+static unsigned long lastBatteryAlertTime = 0;  // Último tiempo de alerta de batería
+static unsigned long lastBatteryCheck = 0;      // Última verificación de batería
+
+// --- PARÁMETROS MANIOBRAS (AJUSTADOS) ---
+const unsigned long BACKUP_TIME = 800;          // Tiempo de retroceso aumentado (ms)
+const unsigned long TURN_TIME = 400;            // Tiempo de giro aumentado (ms)
+const int MANEUVER_BACKUP_SPEED = 100;          // Velocidad de retroceso reducida
+const int MANEUVER_TURN_SPEED = 80;             // Velocidad de giro reducida
+
+// --- PARÁMETROS ALERTAS BATERÍA ---
+const unsigned long BATTERY_CHECK_INTERVAL = 5000;    // Chequeo cada 5 segundos
+const unsigned long BATTERY_ALERT_INTERVAL = 2000;    // Alerta cada 2 segundos
+const int BATTERY_WARNING_TONE = NOTE_A3;            // Tono para advertencia
+const int BATTERY_CRITICAL_TONE = NOTE_C2;           // Tono para crítico
+
+// ==================================================================================================
+// 🔦 SISTEMA VIGÍA VL53L0X - NUEVAS VARIABLES (SIEMPRE ACTIVO)
+// ==================================================================================================
+
+// --- COMANDOS PARA VL53L0X ---
+#define CMD_VL53L0X_ALERT    0xA2  // Alerta de objeto detectado (recibido del ESP32)
+
+// --- VARIABLES VL53L0X ---
+static bool vl53l0xAlertReceived = false;        // Alerta recibida del sensor vigía
+static float vl53l0xAlertDistance = 0.0;         // Distancia reportada en la alerta
+static unsigned long lastVL53AlertTime = 0;      // Último tiempo de alerta
+static bool vl53l0xManeuverActive = false;        // Maniobra por VL53L0X activa
+static unsigned long vl53l0xManeuverStart = 0;    // Inicio de maniobra VL53L0X
+static int vl53l0xAlertCount = 0;                 // Contador de alertas recibidas
+
+// --- PARÁMETROS MANIOBRA VL53L0X ---
+const unsigned long VL53_STOP_TIME = 1000;        // Tiempo de detención (1 segundo)
+const unsigned long VL53_BACKUP_TIME = 800;       // Tiempo de retroceso (800ms)
+const unsigned long VL53_TURN_TIME = 400;         // Tiempo de giro (400ms)
+const int VL53_BACKUP_SPEED = 80;                 // Velocidad de retroceso
+const int VL53_TURN_SPEED = 70;                    // Velocidad de giro
+
+// --- VARIABLES PARA DIAGNÓSTICO ---
+static unsigned long lastDiagTime = 0;                // Último tiempo de diagnóstico
+const unsigned long DIAG_INTERVAL = 5000;            // Diagnóstico cada 5 segundos
+static unsigned long lastEncoderUpdate = 0;           // Última actualización de encoders
+static int encoderLeftCount = 0;                      // Contador simulado de encoder izquierdo
+static int encoderRightCount = 0;                     // Contador simulado de encoder derecho
+
+// ==================================================================================================
+// 🚗 FUNCIONES DE MOVIMIENTO BÁSICO (MODIFICADAS PARA SISTEMA ANTI-ATASCAMIENTO)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🚀 Move_Forward(): Avanza con ajuste de velocidad automático
+// --------------------------------------------------------------------------------------------------
+void Move_Forward(int car_speed) {
+  // Verificar si hay parada por batería crítica
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  int adjustedSpeed = car_speed;
+  
+  // Aplicar ajuste de velocidad solo en modo exploración
+  if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+    adjustedSpeed = (car_speed * speedModifier) / 100;
+    adjustedSpeed = constrain(adjustedSpeed, 40, 200); // Límites optimizados
+  }
+  
+  Serial.print(F(">> Adelante ("));
+  Serial.print(adjustedSpeed);
+  Serial.println(F(")"));
+  
+  digitalWrite(2, HIGH);
+  analogWrite(5, adjustedSpeed);
+  digitalWrite(4, LOW);
+  analogWrite(6, adjustedSpeed);
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🔙 Move_Backward(): Retrocede con ajuste de velocidad
+// --------------------------------------------------------------------------------------------------
+void Move_Backward(int car_speed) {
+  // Verificar si hay parada por batería crítica
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  int adjustedSpeed = car_speed;
+  
+  if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+    adjustedSpeed = (car_speed * speedModifier) / 100;
+    adjustedSpeed = constrain(adjustedSpeed, 40, 200);
+  }
+  
+  Serial.print(F(">> Atras ("));
+  Serial.print(adjustedSpeed);
+  Serial.println(F(")"));
+  
+  digitalWrite(2, LOW);
+  analogWrite(5, adjustedSpeed);
+  digitalWrite(4, HIGH);
+  analogWrite(6, adjustedSpeed);
+}
+
+// --------------------------------------------------------------------------------------------------
+// ⬅️ Rotate_Left(): Gira izquierda con ajuste
+// --------------------------------------------------------------------------------------------------
+void Rotate_Left(int car_speed) {
+  // Verificar si hay parada por batería crítica
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  int adjustedSpeed = car_speed;
+  
+  if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+    adjustedSpeed = (car_speed * speedModifier) / 100;
+    adjustedSpeed = constrain(adjustedSpeed, 40, 200);
+  }
+  
+  Serial.print(F(">> Izquierda ("));
+  Serial.print(adjustedSpeed);
+  Serial.println(F(")"));
+  
+  digitalWrite(2, LOW);
+  analogWrite(5, adjustedSpeed);
+  digitalWrite(4, LOW);
+  analogWrite(6, adjustedSpeed);
+}
+
+// --------------------------------------------------------------------------------------------------
+// ➡️ Rotate_Right(): Gira derecha con ajuste
+// --------------------------------------------------------------------------------------------------
+void Rotate_Right(int car_speed) {
+  // Verificar si hay parada por batería crítica
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  int adjustedSpeed = car_speed;
+  
+  if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+    adjustedSpeed = (car_speed * speedModifier) / 100;
+    adjustedSpeed = constrain(adjustedSpeed, 40, 200);
+  }
+  
+  Serial.print(F(">> Derecha ("));
+  Serial.print(adjustedSpeed);
+  Serial.println(F(")"));
+  
+  digitalWrite(2, HIGH);
+  analogWrite(5, adjustedSpeed);
+  digitalWrite(4, HIGH);
+  analogWrite(6, adjustedSpeed);
+}
+
+// --------------------------------------------------------------------------------------------------
+// ⏹️ STOP(): Detiene completamente el robot
+// --------------------------------------------------------------------------------------------------
+void STOP() {
+  Serial.println(F(">> DETENIDO"));
+  digitalWrite(2, LOW);
+  analogWrite(5, 0);
+  digitalWrite(4, HIGH);
+  analogWrite(6, 0);
+}
+
+// ==================================================================================================
+// 📡 FUNCIONES DE SENSORES Y ACTUADORES
+// 📌 FUNCIÓN PRINCIPAL: Interacción con hardware
+// --------------------------------------------------------------------------------------------------
+// ⚙️ UTILIZADAS POR: modos autónomos, maniobras, efectos visuales/sonoros
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 📏 checkdistance(): Mide distancia con sensor ultrasónico HC-SR04
+// --------------------------------------------------------------------------------------------------
+float checkdistance() {
+  digitalWrite(12, LOW);
+  delayMicroseconds(2);
+  digitalWrite(12, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(12, LOW);
+  long duration = pulseIn(13, HIGH, 30000);
+  if (duration == 0) {
+    Serial.println(F("⚠️ US fallida"));
+    return 200.0;
+  }
+  float distance = duration / 58.00;
+  if (distance < 0 || distance > 400) {
+    Serial.println(F("⚠️ US fuera rango"));
+    return 200.0;
+  }
+  Serial.print(F("Dist: "));
+  Serial.print(distance);
+  Serial.println(F(" cm"));
+  delay(10);
+  return distance;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 💡 setPixelColor(): Establece color uniforme en todos los NeoPixels
+// --------------------------------------------------------------------------------------------------
+void setPixelColor(uint32_t color) {
+  for (int i = 0; i < NUMPIXELS; i++) {
+    pixels.setPixelColor(i, color);
+  }
+  pixels.show();
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🔊 fastBeepAlert(): Genera una alerta sonora rápida
+// --------------------------------------------------------------------------------------------------
+void fastBeepAlert(int duration_ms) {
+  Serial.println(F("-> Beep rapido"));
+  unsigned long endTime = millis() + duration_ms;
+  while (millis() < endTime) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delayMicroseconds(500);
+    digitalWrite(BUZZER_PIN, LOW);
+    delayMicroseconds(500);
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎵 startupSound(): Reproduce sonido de inicio del sistema
+// --------------------------------------------------------------------------------------------------
+void startupSound() {
+  Serial.println(F("-> Sonido inicio"));
+  tone(BUZZER_PIN, NOTE_C5, 90);
+  delay(100);
+  tone(BUZZER_PIN, NOTE_G5, 90);
+  delay(100);
+  tone(BUZZER_PIN, NOTE_C6, 120);
+  delay(120);
+  tone(BUZZER_PIN, NOTE_G6, 250);
+  delay(250);
+  noTone(BUZZER_PIN);
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎶 playHappyMelody(): Reproduce melodía alegre simple
+// --------------------------------------------------------------------------------------------------
+void playHappyMelody() {
+  Serial.println(F("-> Melodia alegre"));
+  int melody[] = { NOTE_E5, NOTE_E5, 0, NOTE_E5, 0, NOTE_C5, NOTE_E5, 0, NOTE_G5 };
+  int noteDurations[] = { 8, 8, 8, 8, 8, 8, 8, 8, 4 };
+  for (int thisNote = 0; thisNote < 9; thisNote++) {
+    int noteDuration = 1000 / noteDurations[thisNote];
+    tone(BUZZER_PIN, melody[thisNote], noteDuration);
+    int pauseBetweenNotes = noteDuration * 1.30;
+    delay(pauseBetweenNotes);
+    noTone(BUZZER_PIN);
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🌈 Wheel(): Función auxiliar para efectos de arcoíris en NeoPixels
+// --------------------------------------------------------------------------------------------------
+uint32_t Wheel(byte WheelPos) {
+  WheelPos = 255 - WheelPos;
+  if (WheelPos < 85) {
+    return pixels.Color(255 - WheelPos * 3, 0, WheelPos * 3);
+  }
+  if (WheelPos < 170) {
+    WheelPos -= 85;
+    return pixels.Color(0, WheelPos * 3, 255 - WheelPos * 3);
+  }
+  WheelPos -= 170;
+  return pixels.Color(WheelPos * 3, 255 - WheelPos * 3, 0);
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🌈 rainbow(): Efecto arcoíris en los NeoPixels
+// --------------------------------------------------------------------------------------------------
+void rainbow(int wait) {
+  for (long firstPixelHue = 0; firstPixelHue < 5 * 256; firstPixelHue += 5) {
+    for (uint16_t i = 0; i < pixels.numPixels(); i++) {
+      int pixelHue = firstPixelHue + (i * 65536L / pixels.numPixels());
+      pixels.setPixelColor(i, pixels.gamma32(pixels.ColorHSV(pixelHue)));
+    }
+    pixels.show();
+    delay(wait);
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎭 theaterChase(): Efecto de persecución tipo teatro
+// --------------------------------------------------------------------------------------------------
+void theaterChase(uint32_t color, int wait) {
+  for (int a = 0; a < 10; a++) {
+    for (int b = 0; b < 3; b++) {
+      pixels.clear();
+      for (uint16_t c = b; c < pixels.numPixels(); c += 3) {
+        pixels.setPixelColor(c, color);
+      }
+      pixels.show();
+      delay(wait);
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🌈 theaterChaseRainbow(): Efecto de persecución con arcoíris
+// --------------------------------------------------------------------------------------------------
+void theaterChaseRainbow(int wait) {
+  for (int j = 0; j < 256; j++) {
+    for (int q = 0; q < 3; q++) {
+      for (uint16_t i = 0; i < pixels.numPixels(); i = i + 3) {
+        pixels.setPixelColor(i + q, Wheel((i + j) % 255));
+      }
+      pixels.show();
+      delay(wait);
+      for (uint16_t i = 0; i < pixels.numPixels(); i = i + 3) {
+        pixels.setPixelColor(i + q, 0);
+      }
+    }
+  }
+}
+
+// ==================================================================================================
+// 🔴 policeLights() – EFECTO DE LUCES POLICIALES (SOLO 3 LEDs)
+// 📌 FUNCIÓN SECUNDARIA | UTILIZADA POR: modo show (Infrared_Tracing)
+// --------------------------------------------------------------------------------------------------
+// ✅ CORRECCIÓN APLICADA: Solo usa LEDs 0 (rojo), 1 (rojo), 2 (azul)
+// ==================================================================================================
+void policeLights() {
+  for(int i=0; i < 3; i++) {
+    pixels.setPixelColor(0, pixels.Color(255, 0, 0));
+    pixels.setPixelColor(1, pixels.Color(255, 0, 0));
+    pixels.setPixelColor(2, pixels.Color(0, 0, 0));
+    pixels.show();
+    delay(100);
+    setPixelColor(pixels.Color(0,0,0));
+    delay(50);
+    pixels.setPixelColor(0, pixels.Color(0, 0, 0));
+    pixels.setPixelColor(1, pixels.Color(0, 0, 0));
+    pixels.setPixelColor(2, pixels.Color(0, 0, 255));
+    pixels.show();
+    delay(100);
+    setPixelColor(pixels.Color(0,0,0));
+    delay(50);
+  }
+}
+
+// ==================================================================================================
+// 📥 CALLBACK I2C (EXTENDIDO PARA NUEVO SISTEMA)
+// 📌 FUNCIÓN PRINCIPAL DE COMUNICACIÓN
+// --------------------------------------------------------------------------------------------------
+// ⚙️ UTILIZADA POR: interrupción I2C → procesada en loop()
+// NOTA: Variables verdaderamente compartidas con ISR (necesitan volatile)
+// ==================================================================================================
+
+// Variables verdaderamente compartidas con ISR (necesitan volatile)
+volatile uint8_t volatile_i2cBuffer[I2C_BUFFER_SIZE];
+volatile bool volatile_i2cDataReady = false;
+
+// --------------------------------------------------------------------------------------------------
+// 📨 receiveEvent(): Callback para recepción de datos I2C
+// --------------------------------------------------------------------------------------------------
+void receiveEvent(int howMany) {
+  int count = 0;
+  while (Wire.available() && count < I2C_BUFFER_SIZE) {
+    volatile_i2cBuffer[count] = Wire.read();
+    count++;
+  }
+  while (count < I2C_BUFFER_SIZE) {
+    volatile_i2cBuffer[count] = 0;
+    count++;
+  }
+  volatile_i2cDataReady = true;
+}
+
+// ==================================================================================================
+// 🔍 FUNCIONES AUXILIARES DE DETECCIÓN
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 📊 readStableLineSensor(): Lee sensor de línea con filtro anti-rebote
+// --------------------------------------------------------------------------------------------------
+bool readStableLineSensor(uint8_t pin) {
+  bool readings[3];
+  for (int i = 0; i < 3; i++) {
+    readings[i] = digitalRead(pin) == LINE_WHITE;
+    delayMicroseconds(100);
+  }
+  return (readings[0] && readings[1] && readings[2]);
+}
+
+// --------------------------------------------------------------------------------------------------
+// ⚠️ checkLocalAbyss(): Verifica abismo con sensores locales (Arduino)
+// --------------------------------------------------------------------------------------------------
+bool checkLocalAbyss() {
+  Left_Tra_Value = digitalRead(7);
+  Center_Tra_Value = digitalRead(8);
+  Right_Tra_Value = digitalRead(9);
+  return (readStableLineSensor(7) || 
+          readStableLineSensor(8) || 
+          readStableLineSensor(9));
+}
+
+// ==================================================================================================
+// 🔋 SISTEMA DE PROTECCIÓN DE BATERÍA (INA219)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔋 checkBatteryStatus(): Verifica y gestiona estado de batería
+// --------------------------------------------------------------------------------------------------
+void checkBatteryStatus() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastBatteryCheck < BATTERY_CHECK_INTERVAL) {
+    return;
+  }
+  lastBatteryCheck = currentTime;
+  
+  // Procesar alertas de batería desde ESP32 (cada 5 segundos)
+  if (batteryCriticalStop) {
+    // Estado CRÍTICO: Parada total + luces rojas parpadeantes
+    STOP();
+    
+    // Parpadeo lento de luces rojas (1Hz)
+    static bool blinkState = false;
+    blinkState = !blinkState;
+    if (blinkState) {
+      setPixelColor(pixels.Color(255, 0, 0)); // Rojo
+    } else {
+      setPixelColor(pixels.Color(0, 0, 0)); // Apagado
+    }
+    
+    // Alerta sonora persistente
+    if (currentTime - lastBatteryAlertTime > BATTERY_ALERT_INTERVAL) {
+      tone(BUZZER_PIN, BATTERY_CRITICAL_TONE, 1000);
+      lastBatteryAlertTime = currentTime;
+      Serial.println(F("🚨🚨 BATERÍA CRÍTICA - SISTEMA DETENIDO"));
+      Serial.println(F("💡 Reemplace baterías para continuar"));
+    }
+    
+    // El robot NO PUEDE moverse hasta que se restablezca
+    return;
+  }
+  
+  if (batteryLowWarning) {
+    // Estado ADVERTENCIA: Funcionamiento normal con alertas
+    if (currentTime - lastBatteryAlertTime > BATTERY_ALERT_INTERVAL) {
+      // Alerta sonora intermitente
+      tone(BUZZER_PIN, BATTERY_WARNING_TONE, 300);
+      
+      // Luces amarillas intermitentes
+      static bool warningBlink = false;
+      warningBlink = !warningBlink;
+      if (warningBlink) {
+        setPixelColor(pixels.Color(255, 150, 0)); // Ámbar
+      } else {
+        // Mantener el color normal del modo actual
+        if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+          setPixelColor(pixels.Color(0, 80, 0)); // Verde para exploración
+        } else {
+          setPixelColor(pixels.Color(0, 0, 0));
+        }
+      }
+      
+      lastBatteryAlertTime = currentTime;
+      Serial.println(F("⚠️ ADVERTENCIA: Batería baja"));
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🔋 resetBatterySystem(): Restablece sistema de batería después de cambio
+// --------------------------------------------------------------------------------------------------
+void resetBatterySystem() {
+  batteryLowWarning = false;
+  batteryCriticalStop = false;
+  batteryAlertActive = false;
+  
+  // Restaurar luces según modo actual
+  if (IR_Mode_Flag) {
+    if (IR_Car_Mode == 'A') {
+      setPixelColor(pixels.Color(0, 80, 0)); // Verde para exploración
+    } else if (IR_Car_Mode == 'Z') {
+      setPixelColor(pixels.Color(0, 0, 255)); // Azul para seguimiento
+    }
+  } else {
+    setPixelColor(pixels.Color(0, 0, 0));
+  }
+  
+  noTone(BUZZER_PIN);
+  Serial.println(F("✅ Sistema de batería restablecido"));
+}
+
+// ==================================================================================================
+// 🚨 SISTEMA DE MANIOBRAS ANTI-ATASCAMIENTO (POR ENCODERS) - CON TIMEOUT
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔄 executeStallRecovery(): Ejecuta maniobra de recuperación específica CON TIMEOUT
+// --------------------------------------------------------------------------------------------------
+void executeStallRecovery(uint8_t maneuverType) {
+  if (recoveryManeuverActive || batteryCriticalStop) {
+    return;
+  }
+  
+  recoveryManeuverActive = true;
+  maneuverStartTime = millis();
+  stallDetected = false;
+  
+  Serial.print(F("🔄 Maniobra Anti-Atasco #"));
+  Serial.println(maneuverType);
+  
+  // Indicador visual de maniobra (naranja)
+  setPixelColor(pixels.Color(255, 100, 0));
+  
+  // Sonido de advertencia
+  tone(BUZZER_PIN, NOTE_A5, 200);
+  delay(250);
+  tone(BUZZER_PIN, NOTE_C5, 200);
+  delay(250);
+  noTone(BUZZER_PIN);
+  
+  // Ejecutar maniobra según tipo
+  switch (maneuverType) {
+    case 0x01: // Retroceso simple
+      Serial.println(F("  ↪️ Retroceso controlado (800ms)"));
+      Move_Backward(MANEUVER_BACKUP_SPEED);
+      delay(BACKUP_TIME);
+      STOP();
+      break;
+      
+    case 0x02: // Retroceso + giro izquierda
+      Serial.println(F("  ↪️ Retroceso + giro izquierda 60°"));
+      Move_Backward(MANEUVER_BACKUP_SPEED);
+      delay(BACKUP_TIME);
+      STOP();
+      delay(100);
+      Rotate_Left(MANEUVER_TURN_SPEED);
+      delay(TURN_TIME);
+      STOP();
+      break;
+      
+    case 0x03: // Retroceso + giro derecha
+      Serial.println(F("  ↪️ Retroceso + giro derecha 60°"));
+      Move_Backward(MANEUVER_BACKUP_SPEED);
+      delay(BACKUP_TIME);
+      STOP();
+      delay(100);
+      Rotate_Right(MANEUVER_TURN_SPEED);
+      delay(TURN_TIME);
+      STOP();
+      break;
+      
+    default: // Retroceso por defecto
+      Serial.println(F("  ↪️ Retroceso default"));
+      Move_Backward(MANEUVER_BACKUP_SPEED);
+      delay(BACKUP_TIME);
+      STOP();
+      break;
+  }
+  
+  // VERIFICAR TIMEOUT DE LA MANIOBRA
+  unsigned long maneuverDuration = millis() - maneuverStartTime;
+  if (maneuverDuration > MANEUVER_TIMEOUT) {
+    Serial.println(F("⚠️ Maniobra timeout - Forzar detención"));
+    STOP();
+    recoveryManeuverActive = false;
+    return;
+  }
+  
+  // Restaurar indicadores según condiciones
+  if (!roughTerrainDetected && !tiltDetected && !batteryLowWarning) {
+    if (IR_Mode_Flag && IR_Car_Mode == 'A') {
+      setPixelColor(pixels.Color(0, 80, 0)); // Verde para exploración
+    }
+  } else if (tiltDetected) {
+    setPixelColor(pixels.Color(255, 255, 0)); // Amarillo para inclinación
+  } else if (roughTerrainDetected) {
+    setPixelColor(pixels.Color(255, 140, 0)); // Naranja para terreno irregular
+  } else if (batteryLowWarning) {
+    setPixelColor(pixels.Color(255, 150, 0)); // Ámbar para batería baja
+  }
+  
+  recoveryManeuverActive = false;
+  lastManeuverTime = millis();
+  
+  Serial.print(F("✅ Maniobra completada en "));
+  Serial.print(maneuverDuration);
+  Serial.println(F(" ms"));
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📊 updateSpeedModifier(): Actualiza modificador de velocidad según condiciones
+// --------------------------------------------------------------------------------------------------
+void updateSpeedModifier() {
+  int newModifier = 100;
+  
+  if (tiltDetected) {
+    // Escalado progresivo según inclinación
+    newModifier = map(constrain(tiltAngle, 15, 45), 15, 45, 70, 40);
+    Serial.print(F("📉 Inclinación detectada: "));
+    Serial.print(tiltAngle);
+    Serial.print(F("° → Velocidad: "));
+    Serial.print(newModifier);
+    Serial.println(F("%"));
+    setPixelColor(pixels.Color(255, 255, 0)); // Amarillo
+  } 
+  else if (roughTerrainDetected) {
+    // Velocidad reducida para terreno irregular
+    newModifier = 70 - (terrainLevel * 10); // Ajuste según nivel
+    newModifier = constrain(newModifier, 40, 70);
+    Serial.print(F("📉 Terreno irregular Nivel "));
+    Serial.print(terrainLevel);
+    Serial.print(F(" → Velocidad: "));
+    Serial.print(newModifier);
+    Serial.println(F("%"));
+    setPixelColor(pixels.Color(255, 140, 0)); // Naranja
+  }
+  else {
+    newModifier = 100;
+    if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryLowWarning) {
+      setPixelColor(pixels.Color(0, 80, 0)); // Verde normal
+    }
+  }
+  
+  speedModifier = newModifier;
+}
+
+// ==================================================================================================
+// 🔦 FUNCIONES VL53L0X - SISTEMA VIGÍA (SIEMPRE ACTIVO - MODIFICADO)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 executeVL53L0XManeuver(): Ejecuta maniobra por alerta del sensor vigía (SOLO en modo exploración)
+// --------------------------------------------------------------------------------------------------
+void executeVL53L0XManeuver(float distance) {
+  if (batteryCriticalStop || recoveryManeuverActive || vl53l0xManeuverActive) {
+    return;
+  }
+  
+  // SOLO ejecutar si estamos en modo exploración
+  if (!(IR_Mode_Flag && IR_Car_Mode == 'A')) {
+    Serial.println(F("🔦 Alerta VL53L0X recibida pero IGNORADA (no estamos en modo exploración)"));
+    return;
+  }
+  
+  vl53l0xManeuverActive = true;
+  vl53l0xManeuverStart = millis();
+  vl53l0xAlertCount++;
+  
+  Serial.println(F("🚨🔦 ALERTA VIGÍA ACTIVADA (MODO EXPLORACIÓN)!"));
+  Serial.print(F("   Distancia detectada: "));
+  Serial.print(distance);
+  Serial.println(F("cm (<14cm)"));
+  
+  // 1. Sonido robótico de alerta
+  Serial.println(F("   🔊 Alarma robótica..."));
+  for (int i = 0; i < 3; i++) {
+    tone(BUZZER_PIN, NOTE_C6, 100);
+    delay(120);
+    tone(BUZZER_PIN, NOTE_G5, 100);
+    delay(120);
+    tone(BUZZER_PIN, NOTE_C5, 100);
+    delay(120);
+  }
+  noTone(BUZZER_PIN);
+  
+  // 2. Detener robot
+  Serial.println(F("   ⏹️ Deteniendo robot (1 segundo)"));
+  STOP();
+  setPixelColor(pixels.Color(255, 0, 255)); // Magenta para alerta vigía
+  delay(VL53_STOP_TIME);
+  
+  // 3. Retroceder lentamente
+  Serial.println(F("   ⬇️ Retrocediendo lentamente..."));
+  Move_Backward(VL53_BACKUP_SPEED);
+  delay(VL53_BACKUP_TIME);
+  STOP();
+  
+  // 4. Giro aleatorio
+  int randomTurn = random(0, 2); // 0 o 1
+  if (randomTurn == 0) {
+    Serial.println(F("   ⬅️ Giro aleatorio IZQUIERDA"));
+    Rotate_Left(VL53_TURN_SPEED);
+  } else {
+    Serial.println(F("   ➡️ Giro aleatorio DERECHA"));
+    Rotate_Right(VL53_TURN_SPEED);
+  }
+  delay(VL53_TURN_TIME);
+  STOP();
+  
+  // 5. Restaurar estado
+  setPixelColor(pixels.Color(0, 80, 0)); // Verde para exploración
+  Serial.println(F("✅ Maniobra vigía completada"));
+  
+  vl53l0xManeuverActive = false;
+  vl53l0xAlertReceived = false;
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 processAntiStallCommands(): Procesa comandos del sistema anti-atascamiento (EXTENDIDO)
+// --------------------------------------------------------------------------------------------------
+void processAntiStallCommands(uint8_t command, uint8_t data) {
+  switch (command) {
+    case 0x90: // Atasco detectado por encoders
+      stallDetected = true;
+      stallType = data;
+      Serial.print(F("🚨 Atasco por Encoders - Tipo: 0x"));
+      Serial.println(data, HEX);
+      
+      if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryCriticalStop) {
+        if (millis() - lastManeuverTime > MANEUVER_COOLDOWN) {
+          executeStallRecovery(data);
+        }
+      }
+      break;
+      
+    case 0x91: // Terreno irregular detectado por MPU6050
+      roughTerrainDetected = true;
+      terrainLevel = data;
+      Serial.print(F("⚠️ Terreno irregular detectado - Nivel: "));
+      Serial.println(terrainLevel);
+      
+      if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryCriticalStop) {
+        updateSpeedModifier();
+      }
+      break;
+      
+    case 0x92: // Inclinación detectada por MPU6050
+      tiltDetected = true;
+      tiltAngle = data;
+      Serial.print(F("⚠️ Inclinación detectada: "));
+      Serial.print(tiltAngle);
+      Serial.println(F("°"));
+      
+      if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryCriticalStop) {
+        updateSpeedModifier();
+      }
+      break;
+      
+    case 0x93: // Comando de maniobra
+      Serial.print(F("🔄 Comando maniobra recibido: 0x"));
+      Serial.println(data, HEX);
+      
+      if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryCriticalStop) {
+        if (millis() - lastManeuverTime > MANEUVER_COOLDOWN) {
+          executeStallRecovery(data);
+        }
+      }
+      break;
+      
+    case 0x94: // Ajuste de velocidad
+      speedModifier = data;
+      Serial.print(F("📊 Ajuste velocidad: "));
+      Serial.print(speedModifier);
+      Serial.println(F("%"));
+      
+      if (IR_Mode_Flag && IR_Car_Mode == 'A' && !batteryCriticalStop) {
+        updateSpeedModifier();
+      }
+      break;
+      
+    case 0x95: // Alerta batería baja
+      batteryLowWarning = true;
+      batteryCriticalStop = false;
+      Serial.print(F("⚠️ BATERÍA BAJA - Nivel: "));
+      Serial.println(data);
+      Serial.println(F("💡 Considere cambiar baterías pronto"));
+      break;
+      
+    case 0x96: // Emergencia batería crítica
+      batteryCriticalStop = true;
+      batteryLowWarning = true;
+      Serial.println(F("🚨🚨 BATERÍA CRÍTICA - SISTEMA SE DETENDRÁ"));
+      Serial.println(F("🛑 Cambie las baterías inmediatamente"));
+      STOP();
+      break;
+      
+    case 0x97: // Batería OK - Resetear sistema
+      resetBatterySystem();
+      Serial.println(F("✅ Batería restaurada - Sistema operativo"));
+      break;
+      
+    case CMD_VL53L0X_ALERT: // Alerta VL53L0X (0xA2) - SIEMPRE ACTIVO
+      vl53l0xAlertReceived = true;
+      vl53l0xAlertDistance = data / 10.0; // Recuperar distancia (enviada x10)
+      Serial.print(F("🚨🔦 ALERTA VL53L0X (SIEMPRE ACTIVO) - Objeto a "));
+      Serial.print(vl53l0xAlertDistance);
+      Serial.println(F("cm (<14cm)"));
+      
+      // Ejecutar maniobra SOLO en modo exploración (la función ya verifica)
+      executeVL53L0XManeuver(vl53l0xAlertDistance);
+      break;
+  }
+}
+
+// ==================================================================================================
+// 🚨 FUNCIÓN AUXILIAR: Ejecuta maniobra de evasión según tipo de alerta
+// 📌 FUNCIÓN PRINCIPAL DE RESPUESTA A AMENAZAS
+// --------------------------------------------------------------------------------------------------
+// ⚙️ DEPENDENCIAS:
+//   - Usa banderas globales de alerta
+//   - Llama a funciones de movimiento y actuadores
+//   - Reinicia banderas tras maniobra
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🚨 executeEvasionManeuver(): Ejecuta maniobra de evasión basada en alertas
+// --------------------------------------------------------------------------------------------------
+void executeEvasionManeuver() {
+  if (batteryCriticalStop) {
+    return; // No ejecutar maniobras si batería crítica
+  }
+  
+  Serial.println(F("¡EVASIÓN ACTIVADA!"));
+  STOP();
+  setPixelColor(pixels.Color(255, 0, 0));
+  fastBeepAlert(200);
+  delay(200);
+  
+  if (globalAbyssDetected) {
+    Serial.println(F("-> ABISMO DETECTADO"));
+    Move_Backward(170); // Velocidad optimizada
+    delay(300);
+    if (Left_Tra_Value == LINE_WHITE) {
+      Rotate_Right(180); // Velocidad optimizada
+    } else if (Right_Tra_Value == LINE_WHITE) {
+      Rotate_Left(180); // Velocidad optimizada
+    } else {
+      Rotate_Right(180); // Velocidad optimizada
+    }
+    delay(500);
+  } else if (leftObstacleDetected) {
+    Serial.println(F("-> OBSTÁCULO IZQUIERDO"));
+    Rotate_Right(170); // Velocidad optimizada
+    delay(400);
+  } else if (rightObstacleDetected) {
+    Serial.println(F("-> OBSTÁCULO DERECHO"));
+    Rotate_Left(170); // Velocidad optimizada
+    delay(400);
+  }
+  
+  STOP();
+  updateSpeedModifier();
+  lastManeuverTime = millis();
+  globalAbyssDetected = false;
+  leftObstacleDetected = false;
+  rightObstacleDetected = false;
+}
+
+// ==================================================================================================
+// 📊 DIAGNÓSTICO DEL SISTEMA
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 📈 updateEncoderSimulation(): Simula actualización de contadores de encoders
+// --------------------------------------------------------------------------------------------------
+void updateEncoderSimulation() {
+  unsigned long currentTime = millis();
+  
+  // Simular incremento de encoders cuando el robot se mueve
+  if (IR_Mode_Flag && IR_Car_Mode == 'A' && !recoveryManeuverActive && !vl53l0xManeuverActive) {
+    if (currentTime - lastEncoderUpdate > 100) {
+      lastEncoderUpdate = currentTime;
+      
+      // Incrementar según la velocidad actual
+      if (speedModifier > 50) {
+        encoderLeftCount += random(1, 6); // Incremento moderado
+        encoderRightCount += random(1, 6);
+      } else {
+        encoderLeftCount += random(0, 3);
+        encoderRightCount += random(0, 3);
+      }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 📋 systemDiagnostic(): Muestra diagnóstico completo del sistema
+// --------------------------------------------------------------------------------------------------
+void systemDiagnostic() {
+  unsigned long currentTime = millis();
+  
+  if (currentTime - lastDiagTime < DIAG_INTERVAL) {
+    return;
+  }
+  
+  lastDiagTime = currentTime;
+  
+  Serial.println(F("╔════════════════════════════════════════╗"));
+  Serial.println(F("║       📊 DIAGNÓSTICO DEL SISTEMA       ║"));
+  Serial.println(F("╠════════════════════════════════════════╣"));
+  
+  // Estado de movimiento
+  Serial.print(F("║ Modo: "));
+  if (IR_Mode_Flag) {
+    Serial.print(F("AUTÓNOMO ("));
+    Serial.print(IR_Car_Mode == 'A' ? F("Evasión") : F("Seguimiento"));
+    Serial.println(F(")           ║"));
+  } else {
+    Serial.println(F("MANUAL                     ║"));
+  }
+  
+  // Estado de encoders (simulado)
+  Serial.print(F("║ Encoders L/R: "));
+  Serial.print(encoderLeftCount);
+  Serial.print(F(" / "));
+  Serial.print(encoderRightCount);
+  Serial.println(F(" pulsos      ║"));
+  
+  // Estado de inclinación y terreno
+  Serial.print(F("║ Inclinación: "));
+  Serial.print(tiltDetected ? F("SI (") : F("NO"));
+  if (tiltDetected) {
+    Serial.print(tiltAngle);
+    Serial.print(F("°)"));
+  }
+  Serial.print(F("         ║"));
+  Serial.println();
+  
+  Serial.print(F("║ Terreno irregular: "));
+  Serial.print(roughTerrainDetected ? F("SI (Nvl ") : F("NO"));
+  if (roughTerrainDetected) {
+    Serial.print(terrainLevel);
+    Serial.print(F("/10)"));
+  }
+  Serial.println(F("     ║"));
+  
+  // Estado de batería
+  Serial.print(F("║ Batería: "));
+  if (batteryCriticalStop) {
+    Serial.print(F("CRÍTICA 🔴             "));
+  } else if (batteryLowWarning) {
+    Serial.print(F("BAJA 🟡              "));
+  } else {
+    Serial.print(F("OK 🟢                "));
+  }
+  Serial.println(F("║"));
+  
+  // Estado del sistema vigía VL53L0X - SIEMPRE ACTIVO
+  Serial.print(F("║ VL53L0X Vigía: "));
+  Serial.print(F("SIEMPRE ACTIVO (14cm)"));
+  if (vl53l0xAlertCount > 0) {
+    Serial.print(F(" Alertas: "));
+    Serial.print(vl53l0xAlertCount);
+  }
+  Serial.println(F("        ║"));
+  
+  // Modificador de velocidad
+  Serial.print(F("║ Velocidad: "));
+  Serial.print(speedModifier);
+  Serial.println(F("%                         ║"));
+  
+  // Maniobras ejecutadas
+  Serial.print(F("║ Maniobras: Atasco="));
+  Serial.print(recoveryManeuverActive ? F("ACTIVA") : F("INACTIVA"));
+  if (vl53l0xManeuverActive) Serial.print(F(" + VIGÍA"));
+  Serial.println(F("         ║"));
+  
+  // Alertas activas
+  Serial.print(F("║ Alertas: Abismo="));
+  Serial.print(globalAbyssDetected ? F("SI") : F("NO"));
+  Serial.print(F(", Izq="));
+  Serial.print(leftObstacleDetected ? F("SI") : F("NO"));
+  Serial.print(F(", Der="));
+  Serial.print(rightObstacleDetected ? F("SI") : F("NO"));
+  Serial.println(F(" ║"));
+  
+  // Tiempo de funcionamiento
+  unsigned long uptime = currentTime / 1000;
+  Serial.print(F("║ Tiempo activo: "));
+  Serial.print(uptime / 60);
+  Serial.print(F("m "));
+  Serial.print(uptime % 60);
+  Serial.println(F("s                    ║"));
+  
+  Serial.println(F("╚════════════════════════════════════════╝"));
+}
+
+// ==================================================================================================
+// 🧠 MODOS DE OPERACIÓN AUTÓNOMOS (MODIFICADOS CON VELOCIDADES OPTIMIZADAS)
+// 📌 FUNCIONES PRINCIPALES DE COMPORTAMIENTO
+// --------------------------------------------------------------------------------------------------
+// ⚙️ CADA MODO ES UNA MÁQUINA DE ESTADOS INDEPENDIENTE
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🕵️‍♂️ Advanced_Obstacle_And_Cliff_Avoidance()
+// Modo de exploración con evasión avanzada, fusión de sensores y reacción a sonido
+// VELOCIDADES OPTIMIZADAS PARA MEJOR EQUILIBRIO
+// --------------------------------------------------------------------------------------------------
+void Advanced_Obstacle_And_Cliff_Avoidance() {
+  enum ExplorationState { EXPLORING, FINISHED_CYCLE, WAITING_FOR_SOUND };
+  static ExplorationState currentState = EXPLORING;
+  static unsigned long explorationStartTime = 0;
+  static unsigned long lastFlashTime = 0;
+  static bool ledFlashState = false;
+  static bool firstEntry = true;
+  
+  if (firstEntry) {
+    Serial.println(F("--- MODO: Evasión CON Sistema Actualizado ---"));
+    Serial.println(F("Estado: EXPLORANDO..."));
+    Serial.println(F("🔦 VL53L0X: SIEMPRE ACTIVO (14cm) - Actuará cuando detecte objetos"));
+    explorationStartTime = millis();
+    currentState = EXPLORING;
+    setPixelColor(pixels.Color(0, 80, 0));
+    firstEntry = false;
+  }
+  
+  // Verificar condiciones de bloqueo
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  if (recoveryManeuverActive || vl53l0xManeuverActive) {
+    delay(10);
+    return;
+  }
+  
+  // Verificar alertas de emergencia
+  if (globalAbyssDetected || leftObstacleDetected || rightObstacleDetected) {
+    executeEvasionManeuver();
+    return;
+  }
+  
+  // Actualizar simulación de encoders
+  updateEncoderSimulation();
+  
+  switch (currentState) {
+    case EXPLORING: {
+      if (millis() - explorationStartTime >= explorationTime) {
+        Serial.println(F("⏱️ Tiempo de exploración finalizado."));
+        currentState = FINISHED_CYCLE;
+        return;
+      }
+      
+      // Monitorear batería
+      checkBatteryStatus();
+      
+      // Leer nivel de luz
+      int lightLevel = analogRead(LDR_SENSOR_PIN);
+      Serial.print(F("💡 Nivel luz: "));
+      Serial.println(lightLevel);
+      bool isDark = (lightLevel > darknessThreshold);
+      
+      // Ajustar brillo según luz ambiental
+      if (isDark) {
+        pixels.setBrightness(255);
+        setPixelColor(pixels.Color(255, 255, 255)); // Blanco en oscuridad
+      } else {
+        pixels.setBrightness(50);
+        // Restaurar color según condiciones
+        if (batteryLowWarning) {
+          setPixelColor(pixels.Color(255, 150, 0)); // Ámbar para batería baja
+        } else if (tiltDetected) {
+          setPixelColor(pixels.Color(255, 255, 0)); // Amarillo para inclinación
+        } else if (roughTerrainDetected) {
+          setPixelColor(pixels.Color(255, 140, 0)); // Naranja para terreno irregular
+        } else {
+          setPixelColor(pixels.Color(0, 80, 0)); // Verde normal
+        }
+      }
+      
+      // Verificar abismo local
+      if (checkLocalAbyss()) {
+        globalAbyssDetected = true;
+        executeEvasionManeuver();
+        return;
+      }
+      
+      // Medir distancia frontal
+      Front_Distance = checkdistance();
+      
+      // Lógica de navegación con ajuste de velocidad (VELOCIDADES OPTIMIZADAS)
+      if (Front_Distance <= 25) {
+        fastBeepAlert(150);
+        STOP();
+        if (!isDark) setPixelColor(pixels.Color(255, 100, 0)); else setPixelColor(pixels.Color(255, 255, 255));
+        
+        // Escanear alternativas
+        Rotate_Left(120); // Velocidad optimizada
+        delay(300);
+        STOP();
+        delay(100);
+        int leftDist = checkdistance();
+        Rotate_Right(120); // Velocidad optimizada
+        delay(300);
+        STOP();
+        delay(100);
+        int rightDist = checkdistance();
+        Rotate_Left(120); // Velocidad optimizada
+        delay(300);
+        STOP();
+        delay(100);
+        
+        // Tomar decisión basada en mejores condiciones
+        if (leftDist > rightDist && leftDist > 20) {
+          Rotate_Left(120); // Velocidad optimizada
+          delay(500);
+        } else if (rightDist > leftDist && rightDist > 20) {
+          Rotate_Right(120); // Velocidad optimizada
+          delay(500);
+        } else {
+          Move_Backward(120); // Velocidad optimizada
+          delay(300);
+          STOP();
+          if (random(1, 100) >= 50) {
+            Rotate_Left(120); // Velocidad optimizada
+          } else {
+            Rotate_Right(120); // Velocidad optimizada
+          }
+          delay(500);
+        }
+        STOP();
+        if (!isDark) updateSpeedModifier(); else setPixelColor(pixels.Color(255, 255, 255));
+      } 
+      else if (Front_Distance > 25 && Front_Distance <= 40) {
+        // Zona de precaución - VELOCIDAD OPTIMIZADA
+        if (!isDark) setPixelColor(pixels.Color(255, 255, 0)); else setPixelColor(pixels.Color(255, 255, 255));
+        Move_Forward(85); // Velocidad optimizada
+      } 
+      else {
+        // Zona segura - VELOCIDAD NORMAL OPTIMIZADA
+        if (!isDark) updateSpeedModifier(); else setPixelColor(pixels.Color(255, 255, 255));
+        Move_Forward(100); // Velocidad optimizada
+      }
+      break;
+    }
+    
+    case FINISHED_CYCLE: {
+      Serial.println(F("Estado: CICLO FINALIZADO"));
+      STOP();
+      pixels.setBrightness(50);
+      
+      // Sonido de finalización
+      tone(BUZZER_PIN, NOTE_G3, 150); delay(150);
+      tone(BUZZER_PIN, NOTE_C3, 200); delay(200);
+      tone(BUZZER_PIN, NOTE_D2, 250); delay(250);
+      noTone(BUZZER_PIN);
+      
+      currentState = WAITING_FOR_SOUND;
+      Serial.println(F("⏳ Esperando sonido para reiniciar..."));
+      break;
+    }
+    
+    case WAITING_FOR_SOUND: {
+      // Efecto de parpadeo naranja
+      if (millis() - lastFlashTime > 300) {
+        lastFlashTime = millis();
+        if (ledFlashState) {
+          setPixelColor(pixels.Color(255, 165, 0));
+        } else {
+          setPixelColor(pixels.Color(0, 0, 0));
+        }
+        ledFlashState = !ledFlashState;
+      }
+      
+      // Detectar sonido para reiniciar
+      if (digitalRead(SOUND_SENSOR_PIN) == HIGH) {
+        Serial.println(F("🎵 ¡SONIDO DETECTADO! Reiniciando..."));
+        tone(BUZZER_PIN, NOTE_C6, 80); delay(90);
+        tone(BUZZER_PIN, NOTE_G6, 150); delay(160);
+        noTone(BUZZER_PIN);
+        explorationStartTime = millis();
+        currentState = EXPLORING;
+        setPixelColor(pixels.Color(0, 80, 0));
+        Serial.println(F("-> REINICIANDO EXPLORACIÓN"));
+      }
+      break;
+    }
+  }
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎭 Infrared_Tracing()
+// Modo de show con secuencias de luces, sonido y movimiento
+// (MANTENIDO SIN CAMBIOS SIGNIFICATIVOS)
+// --------------------------------------------------------------------------------------------------
+void Infrared_Tracing() { 
+  // Verificar batería crítica
+  if (batteryCriticalStop) {
+    Serial.println(F("🚨 Modo SHOW cancelado - Batería crítica"));
+    return;
+  }
+  
+  for (int j = 0; j < 256; j++) {
+    for (int i = 0; i < NUMPIXELS; i++) {
+      pixels.setPixelColor(i, pixels.Color((i * 256 / NUMPIXELS + j) & 255, 0, 0));
+    }
+    pixels.show();
+    delay(1);
+  }
+  
+  for (int j = 0; j < 256; j++) {
+    for (int i = 0; i < NUMPIXELS; i++) {
+      pixels.setPixelColor(i, pixels.Color(0, (i * 256 / NUMPIXELS + j) & 255, 0));
+    }
+    pixels.show();
+    delay(1);
+  }
+  
+  for (int j = 0; j < 256; j++) {
+    for (int i = 0; i < NUMPIXELS; i++) {
+      pixels.setPixelColor(i, pixels.Color(0, 0, (i * 256 / NUMPIXELS + j) & 255));
+    }
+    pixels.show();
+    delay(1);
+  }
+  
+  setPixelColor(pixels.Color(0,0,0));
+  tone(BUZZER_PIN, NOTE_C4, 100);
+  delay(120);
+  tone(BUZZER_PIN, NOTE_E4, 100);
+  delay(120);
+  tone(BUZZER_PIN, NOTE_G4, 150);
+  delay(200);
+  noTone(BUZZER_PIN);
+  
+  setPixelColor(pixels.Color(0, 0, 255));
+  for (V_Servo_angle = 45; V_Servo_angle <= 135; V_Servo_angle += 1) {
+    servo_10.write(V_Servo_angle);
+    delay(15);
+  }
+  delay(300);
+  
+  for (V_Servo_angle = 135; V_Servo_angle >= 45; V_Servo_angle -= 1) {
+    servo_10.write(V_Servo_angle);
+    delay(15);
+  }
+  V_Servo_angle = 90;
+  servo_10.write(V_Servo_angle);
+  setPixelColor(pixels.Color(0,0,0)); 
+  delay(250);
+  
+  int presentation_melody[] = {NOTE_C4, NOTE_D4, NOTE_E4, NOTE_C4, NOTE_E4, NOTE_F4, NOTE_G4};
+  int presentation_durations[] = {4, 4, 4, 4, 4, 4, 2}; 
+  
+  for (int i = 0; i < 7; i++) {
+    int noteDuration = 1000 / presentation_durations[i];
+    tone(BUZZER_PIN, presentation_melody[i], noteDuration);
+    if (i % 2 == 0) {
+      setPixelColor(pixels.Color(255, 0, 255));
+      Rotate_Left(150);
+    } else {
+      setPixelColor(pixels.Color(0, 255, 255));
+      Rotate_Right(150);
+    }
+    int pauseBetweenNotes = noteDuration * 1.30;
+    delay(pauseBetweenNotes);
+    noTone(BUZZER_PIN); 
+    STOP();
+    setPixelColor(pixels.Color(0,0,0)); 
+    delay(50); 
+  }
+  
+  Serial.println(F("--> Super Mario"));
+  int underworld_melody[] = {
+    NOTE_C4, NOTE_C5, NOTE_A3, NOTE_A4, NOTE_AS3, NOTE_AS4, REST,
+    NOTE_C4, NOTE_C5, NOTE_A3, NOTE_A4, NOTE_AS3, NOTE_AS4, REST,
+  };
+  int underworld_durations[] = {
+    12, 12, 12, 12, 12, 12, 6,
+    12, 12, 12, 12, 12, 12, 6,
+  };
+  
+  for (int i = 0; i < 14; i++) {
+    int noteDuration = 1200 / underworld_durations[i];
+    tone(BUZZER_PIN, underworld_melody[i], noteDuration);
+    if (underworld_melody[i] != REST) {
+        if (i % 4 == 0) Rotate_Left(80);
+        if (i % 4 == 2) Rotate_Right(80);
+        pixels.setPixelColor(i % NUMPIXELS, pixels.Color(139, 0, 0));
+        pixels.show();
+    }
+    delay(noteDuration);
+    STOP();
+    setPixelColor(pixels.Color(0,0,0));
+  }
+  noTone(BUZZER_PIN);
+  delay(500);
+  
+  Serial.println(F("--> Pink Panther"));
+  int panther_melody[] = {
+    NOTE_CS4, NOTE_D4, REST, NOTE_E4, NOTE_F4, REST, NOTE_CS4, NOTE_D4, REST, NOTE_E4, NOTE_F4, 
+    NOTE_B4, NOTE_AS4, REST, NOTE_A4, NOTE_G4, NOTE_E4, NOTE_D4, NOTE_E4
+  };
+  int panther_durations[] = {
+    8, 16, 16, 8, 8, 16, 8, 16, 16, 8, 8,
+    8, 8, 16, 8, 8, 8, 8, 4
+  };
+  
+  for (int i = 0; i < 19; i++) {
+    int noteDuration = 1800 / panther_durations[i];
+    tone(BUZZER_PIN, panther_melody[i], noteDuration);
+    if (panther_melody[i] != REST) {
+        if (i < 11) {
+            Rotate_Left(70);
+            theaterChase(pixels.Color(255, 20, 147), 70);
+        } else {
+            Rotate_Right(100);
+            theaterChase(pixels.Color(255, 182, 193), 50);
+        }
+    }
+    delay(noteDuration);
+    STOP();
+    setPixelColor(pixels.Color(0,0,0));
+  }
+  noTone(BUZZER_PIN);
+  delay(500);
+  
+  Serial.println(F("--> Addams Family"));
+  int addams_melody[] = {
+    NOTE_C4, NOTE_D4, NOTE_E4, NOTE_F4, REST, REST,
+    NOTE_C4, NOTE_D4, NOTE_E4, NOTE_F4, REST, REST,
+    NOTE_G4, NOTE_A4, NOTE_AS4, NOTE_B4, REST, NOTE_C4
+  };
+  int addams_durations[] = {
+    8, 8, 8, 8, 4, 4,
+    8, 8, 8, 8, 4, 4,
+    8, 8, 8, 8, 8, 4
+  };
+  
+  for (int i = 0; i < 18; i++) {
+    int noteDuration = 1000 / addams_durations[i];
+    if (addams_melody[i] == REST) {
+      STOP();
+      setPixelColor(pixels.Color(255, 255, 255));
+      tone(BUZZER_PIN, NOTE_C6, 50);
+      delay(50);
+      setPixelColor(pixels.Color(0,0,0));
+    } else {
+      tone(BUZZER_PIN, addams_melody[i], noteDuration);
+      Move_Forward(100);
+      setPixelColor(pixels.Color(75, 0, 130));
+      delay(noteDuration/2);
+      Move_Backward(100);
+      delay(noteDuration/2);
+    }
+    delay(noteDuration * 0.3);
+  }
+  noTone(BUZZER_PIN);
+  STOP();
+  delay(500);
+  
+  Serial.println(F("--> Cantina Band"));
+  int cantina_melody[] = {
+    NOTE_A4, NOTE_D5, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_E4, NOTE_D4, 
+    NOTE_A4, NOTE_D5, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_E4, NOTE_D4,
+    NOTE_A4, NOTE_D5, NOTE_A4, NOTE_G4, NOTE_F4, NOTE_E4, NOTE_F4, NOTE_D4
+  };
+  int cantina_durations[] = {
+    8, 8, 8, 8, 8, 8, 4, 
+    8, 8, 8, 8, 8, 8, 4,
+    8, 8, 8, 8, 8, 8, 8, 4
+  };
+  
+  for (int i = 0; i < 22; i++) {
+    int noteDuration = 1000 / cantina_durations[i];
+    tone(BUZZER_PIN, cantina_melody[i], noteDuration);
+    if (i % 7 == 0) {
+        Rotate_Left(150);
+    } else {
+        if(i % 2 == 0) Rotate_Right(90);
+        else Rotate_Left(90);
+    }
+    policeLights();
+    delay(noteDuration);
+    STOP();
+  }
+  noTone(BUZZER_PIN);
+  delay(500);
+  
+  Serial.println(F("-> Final..."));
+  tone(BUZZER_PIN, NOTE_G5, 250); delay(260);
+  tone(BUZZER_PIN, NOTE_C6, 500); delay(510);
+  noTone(BUZZER_PIN);
+  
+  Rotate_Right(100);
+  theaterChase(pixels.Color(255, 215, 0), 70);
+  STOP();
+  delay(500);
+  
+  Serial.println(F("-> ¡GRAN FINAL!"));
+  Rotate_Left(320);
+  for(int i=0; i<3; i++){
+    rainbow(0);
+  }
+  Move_Forward(200);
+  setPixelColor(pixels.Color(0, 255, 0));
+  delay(200);
+  Move_Backward(200);
+  setPixelColor(pixels.Color(255, 0, 0));
+  delay(200);
+  STOP();
+  Rotate_Right(180);
+  theaterChaseRainbow(10);
+  Rotate_Left(180);
+  theaterChaseRainbow(10);
+  
+  tone(BUZZER_PIN, NOTE_G5, 150); delay(160);
+  tone(BUZZER_PIN, NOTE_C6, 150); delay(160);
+  tone(BUZZER_PIN, NOTE_E6, 150); delay(160);
+  tone(BUZZER_PIN, NOTE_G6, 500); delay(550);
+  noTone(BUZZER_PIN);
+  
+  tone(BUZZER_PIN, NOTE_C7, 100); delay(110);
+  tone(BUZZER_PIN, NOTE_G6, 200); delay(210);
+  noTone(BUZZER_PIN);
+  
+  for(int i=0; i<NUMPIXELS; i++){
+    pixels.setPixelColor(i, pixels.Color(0,255,0));
+    pixels.show();
+    delay(100);
+  }
+  delay(1000);
+  
+  for(int i=NUMPIXELS-1; i>=0; i--){
+    pixels.setPixelColor(i, pixels.Color(0,0,0));
+    pixels.show();
+    delay(150);
+  }
+  
+  Serial.println(F("--- SHOW TERMINADO ---"));
+}
+
+// --------------------------------------------------------------------------------------------------
+// 🎯 Ultrasonic_Follow_Advanced()
+// Modo de seguimiento con control proporcional y detección de abismos
+// (MANTENIDO SIN CAMBIOS SIGNIFICATIVOS)
+// --------------------------------------------------------------------------------------------------
+void Ultrasonic_Follow_Advanced() {
+  enum FollowState { SEARCHING, APPROACHING, TARGET_ACQUIRED, WARNING_TOO_CLOSE };
+  static FollowState currentState = SEARCHING;
+  static FollowState previousState = SEARCHING;
+  static unsigned long lastActionTime = 0;
+  static bool strobeState = false;
+  const int MAX_DETECTION_RANGE = 100;
+  const int TARGET_DISTANCE = 25;
+  const int SAFE_ZONE = 5;
+  const int TOO_CLOSE_DISTANCE = 12;
+  const float KP = 6.0;
+  const int MAX_SPEED = 190; // Optimizado
+  const int MIN_SPEED = 75;  // Optimizado
+  
+  // Verificar batería crítica
+  if (batteryCriticalStop) {
+    STOP();
+    return;
+  }
+  
+  // Monitorear batería
+  checkBatteryStatus();
+  
+  if (globalAbyssDetected) {
+    executeEvasionManeuver();
+    return;
+  }
+  
+  if (checkLocalAbyss()) {
+    globalAbyssDetected = true;
+    executeEvasionManeuver();
+    return;
+  }
+  
+  previousState = currentState;
+  Front_Distance = checkdistance();
+  
+  if (Front_Distance > MAX_DETECTION_RANGE || Front_Distance <= 0) {
+    currentState = SEARCHING;
+  } else if (Front_Distance < TOO_CLOSE_DISTANCE) {
+    currentState = WARNING_TOO_CLOSE;
+  } else if (abs(Front_Distance - TARGET_DISTANCE) <= SAFE_ZONE) {
+    currentState = TARGET_ACQUIRED;
+  } else {
+    currentState = APPROACHING;
+  }
+  
+  if (currentState != previousState) {
+    noTone(BUZZER_PIN);
+    Serial.print(F("Cambio: "));
+    if (currentState == APPROACHING && previousState == SEARCHING) {
+      Serial.println(F("OBJ DETECTADO"));
+      tone(BUZZER_PIN, NOTE_A6, 75);
+      delay(80);
+      tone(BUZZER_PIN, NOTE_D7, 120);
+      setPixelColor(pixels.Color(0, 255, 255));
+      delay(120);
+    } else if (currentState == TARGET_ACQUIRED) {
+      Serial.println(F("OBJ LOGRADO"));
+      STOP();
+      tone(BUZZER_PIN, NOTE_C5, 100); delay(110);
+      tone(BUZZER_PIN, NOTE_E5, 100); delay(110);
+      tone(BUZZER_PIN, NOTE_G5, 100); delay(110);
+      tone(BUZZER_PIN, NOTE_C6, 300);
+    }
+  }
+  
+  unsigned long currentTime = millis();
+  
+  switch (currentState) {
+    case SEARCHING: {
+      if (previousState != SEARCHING) Serial.println(F("BUSCANDO..."));
+      STOP();
+      int blueValue = (int)(sin(currentTime / 500.0) * 127 + 128);
+      setPixelColor(pixels.Color(0, 0, blueValue));
+      if (currentTime - lastActionTime > 2000) {
+        tone(BUZZER_PIN, NOTE_G4, 100);
+        lastActionTime = currentTime;
+      }
+      break;
+    }
+    
+    case APPROACHING: {
+      if (previousState != APPROACHING) Serial.println(F("ACERCANDO..."));
+      int speed = constrain(KP * (Front_Distance - TARGET_DISTANCE), MIN_SPEED, MAX_SPEED);
+      Move_Forward(speed);
+      setPixelColor(pixels.Color(255, 180, 0));
+      break;
+    }
+    
+    case TARGET_ACQUIRED: {
+      if (previousState != TARGET_ACQUIRED) Serial.println(F("OBJ POSICIÓN"));
+      STOP();
+      setPixelColor(pixels.Color(0, 255, 0));
+      break;
+    }
+    
+    case WARNING_TOO_CLOSE: {
+      if (previousState != WARNING_TOO_CLOSE) Serial.println(F("¡¡CERCA!!"));
+      Move_Backward(MAX_SPEED);
+      if (currentTime - lastActionTime > 100) {
+        if (strobeState) {
+          tone(BUZZER_PIN, NOTE_A7, 90);
+        } else {
+          tone(BUZZER_PIN, NOTE_DS7, 90);
+        }
+        strobeState = !strobeState;
+        setPixelColor(strobeState ? pixels.Color(255, 0, 0) : pixels.Color(0, 0, 0));
+        lastActionTime = currentTime;
+      }
+      break;
+    }
+    
+    default:
+      currentState = SEARCHING;
+      break;
+  }
+}
+
+// ==================================================================================================
+// 🧪 FUNCIÓN DE CONFIGURACIÓN (SETUP)
+// 📌 FUNCIÓN PRINCIPAL DE INICIALIZACIÓN
+// --------------------------------------------------------------------------------------------------
+// ⚙️ CONFIGURA:
+//   - Serial, I2C, pines, actuadores, sensores
+//   - Desactiva pull-ups internas en I2C (A4/A5) para evitar conflictos
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// ⚙️ setup(): Configuración inicial del sistema
+// --------------------------------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  Serial.println(F("================================================"));
+  Serial.println(F("🤖 ROBOT MULTIFUNCIÓN - SISTEMA ACTUALIZADO"));
+  Serial.println(F("📌 Anti-Atascamiento por ENCODERS + Protección Batería + VL53L0X (SIEMPRE ACTIVO)"));
+  Serial.println(F("📊 Con diagnóstico, timeout de maniobras y sistema vigía SIEMPRE ACTIVO (14cm)"));
+  Serial.println(F("================================================"));
+  Serial.println(F("🚨 NUEVO SISTEMA IMPLEMENTADO:"));
+  Serial.println(F("   • Anti-atascamiento por 2 ENCODERS LM393"));
+  Serial.println(F("   • Protección batería por INA219 (8.4V máximo)"));
+  Serial.println(F("   • Control inclinación/vibración por MPU6050"));
+  Serial.println(F("   • Kalman filter para MPU6050"));
+  Serial.println(F("   • Timeout en maniobras (3 segundos)"));
+  Serial.println(F("   • Diagnóstico periódico cada 5 segundos"));
+  Serial.println(F("   • SISTEMA VIGÍA por VL53L0X - SIEMPRE ACTIVO (14cm)"));
+  Serial.println(F("   • VELOCIDADES OPTIMIZADAS para mejor equilibrio"));
+  Serial.println(F("================================================"));
+  
+  // CONFIGURACIÓN CRÍTICA: Deshabilitar pull-ups internas en A4/A5
+  pinMode(A4, INPUT);
+  pinMode(A5, INPUT);
+  digitalWrite(A4, LOW);
+  digitalWrite(A5, LOW);
+  Serial.println(F("✅ Pull-ups I2C internas DESHABILITADAS"));
+  Serial.println(F("   (PCA9306 con pull-up externas de 10KΩ)"));
+  
+  // Inicializar actuadores
+  servo_10.attach(10);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pixels.begin();
+  pixels.setBrightness(50);
+  setPixelColor(pixels.Color(0, 0, 0));
+  Serial.println(F("✅ Actuadores OK"));
+  
+  // Configurar I2C como esclavo
+  Wire.begin(I2C_ADDRESS);
+  Wire.onReceive(receiveEvent);
+  Serial.println(F("✅ I2C esclavo addr 8"));
+  Serial.println(F("   Protocolo extendido para VL53L0X SIEMPRE ACTIVO"));
+  
+  // Sonido de inicio
+  startupSound();
+  
+  // Configurar pines E/S
+  pinMode(7, INPUT);
+  pinMode(8, INPUT);
+  pinMode(9, INPUT);
+  pinMode(2, OUTPUT);
+  pinMode(5, OUTPUT);
+  pinMode(4, OUTPUT);
+  pinMode(6, OUTPUT);
+  pinMode(12, OUTPUT);
+  pinMode(13, INPUT);
+  pinMode(SOUND_SENSOR_PIN, INPUT);
+  Serial.println(F("✅ Pines E/S OK"));
+  
+  // Inicializar variables
+  speed_value = 150;
+  V_Servo_angle = 90;
+  Left_Tra_Value = 0;
+  Center_Tra_Value = 0;
+  Right_Tra_Value = 0;
+  Front_Distance = 0;
+  servo_10.write(V_Servo_angle);
+  
+  // Inicializar sistema anti-atascamiento
+  stallDetected = false;
+  roughTerrainDetected = false;
+  tiltDetected = false;
+  speedModifier = 100;
+  recoveryManeuverActive = false;
+  
+  // Inicializar sistema de batería
+  batteryLowWarning = false;
+  batteryCriticalStop = false;
+  batteryAlertActive = false;
+  
+  // Inicializar sistema vigía VL53L0X - SIEMPRE ACTIVO
+  vl53l0xAlertReceived = false;
+  vl53l0xManeuverActive = false;
+  vl53l0xAlertDistance = 0.0;
+  vl53l0xAlertCount = 0;
+  
+  // Inicializar variables de diagnóstico
+  lastDiagTime = 0;
+  lastEncoderUpdate = 0;
+  encoderLeftCount = 0;
+  encoderRightCount = 0;
+  
+  Serial.println(F("✅ Sistema anti-atascamiento OK"));
+  Serial.println(F("✅ Sistema protección batería OK"));
+  Serial.println(F("✅ Sistema diagnóstico OK"));
+  Serial.println(F("✅ Sistema vigía VL53L0X - SIEMPRE ACTIVO (14cm)"));
+  Serial.println(F("✅ Velocidades OPTIMIZADAS para mejor equilibrio"));
+  Serial.println(F("✅ Timeout maniobras configurado (3 segundos)"));
+  Serial.println(F("================================================"));
+  Serial.println(F("🚀 Sistema listo."));
+  Serial.println(F("   Modos:"));
+  Serial.println(F("   - %A#: Evasión + VL53L0X SIEMPRE ACTIVO (14cm)"));
+  Serial.println(F("   - %Z#: Seguimiento (con protección, ignora VL53L0X)"));
+  Serial.println(F("   - %T#: Show (con protección, ignora VL53L0X)"));
+  Serial.println(F("   - Diagnóstico automático cada 5 segundos"));
+  Serial.println(F("================================================"));
+}
+
+// ==================================================================================================
+// 🔄 BUCLE PRINCIPAL (LOOP)
+// 📌 FUNCIÓN PRINCIPAL DE EJECUCIÓN CONTINUA
+// --------------------------------------------------------------------------------------------------
+// ⚙️ ORQUESTRA:
+//   - Comunicación I2C con ESP32 (alertas sincronizadas)
+//   - Detección local de abismos
+//   - Ejecución de maniobras con cooldown de 2000 ms
+//   - Protección de batería
+//   - Procesamiento de comandos BLE
+//   - Ejecución de modos autónomos
+//   - Diagnóstico del sistema
+//   - Manejo de alertas VL53L0X (SIEMPRE ACTIVO)
+// ==================================================================================================
+
+// --------------------------------------------------------------------------------------------------
+// 🔄 loop(): Bucle principal de ejecución
+// --------------------------------------------------------------------------------------------------
+void loop() {
+  // 1. Procesar datos I2C del ESP32
+  if (volatile_i2cDataReady) {
+    uint8_t localBuffer[I2C_BUFFER_SIZE];
+    noInterrupts();
+    localBuffer[0] = volatile_i2cBuffer[0];
+    localBuffer[1] = volatile_i2cBuffer[1];
+    volatile_i2cDataReady = false;
+    interrupts();
+    
+    uint8_t command = localBuffer[0];
+    uint8_t data = localBuffer[1];
+    
+    switch (command) {
+      case 0x01:
+        globalAbyssDetected = true;
+        Serial.println(F("🚨 I2C: ABISMO detectado por ESP32"));
+        break;
+        
+      case 0x02:
+        leftObstacleDetected = true;
+        Serial.println(F("🚨 I2C: OBSTÁCULO IZQUIERDO detectado"));
+        break;
+        
+      case 0x03:
+        rightObstacleDetected = true;
+        Serial.println(F("🚨 I2C: OBSTÁCULO DERECHO detectado"));
+        break;
+        
+      case 0x90: // Atasco por encoders
+      case 0x91: // Terreno irregular
+      case 0x92: // Inclinación
+      case 0x93: // Maniobra
+      case 0x94: // Ajuste velocidad
+      case 0x95: // Batería baja
+      case 0x96: // Batería crítica
+      case 0x97: // Batería OK
+      case CMD_VL53L0X_ALERT: // Alerta VL53L0X (0xA2) - SIEMPRE ACTIVO
+        processAntiStallCommands(command, data);
+        break;
+        
+      default:
+        Serial.print(F("❓ I2C comando desconocido: 0x"));
+        Serial.println(command, HEX);
+        break;
+    }
+  }
+  
+  // 2. Verificar detecciones locales (solo si no hay alertas activas)
+  if (!globalAbyssDetected && !leftObstacleDetected && !rightObstacleDetected && 
+      !stallDetected && (millis() - lastManeuverTime > MANEUVER_COOLDOWN) && !vl53l0xManeuverActive) {
+    if (checkLocalAbyss()) {
+      globalAbyssDetected = true;
+      Serial.println(F("🚨 LOCAL: ABISMO detectado por sensores locales"));
+    }
+  }
+  
+  // 3. Ejecutar maniobras de evasión si hay alertas
+  if (globalAbyssDetected || leftObstacleDetected || rightObstacleDetected) {
+    executeEvasionManeuver();
+  }
+  
+  // 4. Procesar comandos BLE
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    BLE_value_temp += c;
+  }
+  
+  if (BLE_value_temp.length() > 0 && BLE_value_temp.endsWith("#")) {
+    BLE_value = BLE_value_temp;
+    BLE_value_temp = "";
+    Serial.print(F("\n📱 BLE: "));
+    Serial.println(BLE_value);
+    
+    if (BLE_value.length() <= 4 && BLE_value.startsWith("%") && BLE_value.endsWith("#")) {
+      if (IR_Mode_Flag) {
+        Serial.println(F("🔄 Saliendo modo autónomo"));
+        STOP();
+        setPixelColor(pixels.Color(0, 0, 0));
+        IR_Mode_Flag = false;
+        IR_Car_Mode = ' ';
+      }
+      
+      char command = BLE_value.charAt(1);
+      switch (command) {
+        case 'H':
+          V_Servo_angle = min(180, V_Servo_angle + 4);
+          servo_10.write(V_Servo_angle);
+          Serial.println(F("⬆️ Servo +4"));
+          break;
+          
+        case 'G':
+          V_Servo_angle = max(0, V_Servo_angle - 4);
+          servo_10.write(V_Servo_angle);
+          Serial.println(F("⬇️ Servo -4"));
+          break;
+          
+        case 'F':
+          Move_Forward(150);
+          delay(400);
+          STOP();
+          Serial.println(F("⬆️ Adelante"));
+          break;
+          
+        case 'B':
+          Move_Backward(150);
+          delay(400);
+          STOP();
+          Serial.println(F("⬇️ Atras"));
+          break;
+          
+        case 'L':
+          Rotate_Left(110);
+          delay(250);
+          STOP();
+          Serial.println(F("⬅️ Izquierda"));
+          break;
+          
+        case 'R':
+          Rotate_Right(110);
+          delay(250);
+          STOP();
+          Serial.println(F("➡️ Derecha"));
+          break;
+          
+        case 'T':
+          Serial.println(F("🎭 Modo SHOW activado"));
+          Infrared_Tracing();
+          break;
+          
+        case 'S':
+          STOP();
+          setPixelColor(pixels.Color(0, 0, 0));
+          Serial.println(F("⏹️ Detenido"));
+          break;
+          
+        case 'A':
+          IR_Mode_Flag = true;
+          IR_Car_Mode = 'A';
+          Serial.println(F("🕵️‍♂️ Modo Evasión + VL53L0X SIEMPRE ACTIVO (14cm)"));
+          Serial.println(F("   El VL53L0X actuará automáticamente al detectar objetos"));
+          break;
+          
+        case 'Z':
+          IR_Mode_Flag = true;
+          IR_Car_Mode = 'Z';
+          Serial.println(F("🎯 Modo Seguimiento activado (VL53L0X ignorado)"));
+          break;
+          
+        default:
+          Serial.println(F("❓ Comando BLE desconocido"));
+          break;
+      }
+    } else {
+      Serial.println(F("❌ Formato BLE inválido"));
+      BLE_value_temp = "";
+    }
+    BLE_value = "";
+  }
+  
+  // 5. Monitorear batería (en todo momento)
+  checkBatteryStatus();
+  
+  // 6. Mostrar diagnóstico del sistema
+  systemDiagnostic();
+  
+  // 7. Ejecutar modo autónomo si está activado
+  if (IR_Mode_Flag) {
+    if (IR_Car_Mode == 'A') {
+      Advanced_Obstacle_And_Cliff_Avoidance();
+    } else if (IR_Car_Mode == 'Z') {
+      Ultrasonic_Follow_Advanced();
+    }
+  }
+  
+  delay(10);
+}
